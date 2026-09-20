@@ -1,0 +1,145 @@
+"""Per-position case study on one fixed prompt: how the push onto d_l and the
+CLAS gate a_l build up across token positions (prompt then generated) and layers.
+Single attribute -> 1x3 heatmaps; a pair -> the joint steer, 2x2 heatmaps.
+
+    python mech/position.py --attrs de,cot:present
+    python mech/position.py --pairs "de,cot:present  ru,humor:funny"
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+
+import numpy as np
+
+sys.path.insert(0, ".")
+from attributes import parse_attrs  # noqa: E402
+from steering import CLAS, LAS, Compose  # noqa: E402
+from utils import MODEL, load_model, load_pt, n_layers, set_seed  # noqa: E402
+from mech._probes import base_prompts  # noqa: E402
+from mech._style import outpath, save, setup  # noqa: E402
+from mech._trace import gen_fixed, rec_fn  # noqa: E402
+
+
+def per_pos(model, tok, prompt, L, fn, subs, mnt):
+    """-> ([(proj[L,P+mnt], alpha[L,P+mnt]) per sub], P). Exactly mnt gen tokens, B=1."""
+    for s in subs:
+        s.alphas = {}
+    gen_fixed(model, tok, [prompt], L, fn, mnt, 1)
+    out = []
+    for s in subs:
+        pr = np.array([np.concatenate([c["proj"].reshape(-1).numpy() for c in s.alphas[l]]) for l in L])
+        al = np.array([np.concatenate([c["alpha"].reshape(-1).numpy() for c in s.alphas[l]]) for l in L])
+        out.append((pr, al))
+    for s in subs:
+        s.alphas = None
+    return out, out[0][0].shape[1] - mnt
+
+
+def clas(model, run_dir, slug, L):
+    D = load_pt(f"{run_dir}/directions/directions_{slug}.pt")["directions"].to(model.device)
+    m = CLAS(D, L).to(model.device)
+    m.load_state_dict(load_pt(f"{run_dir}/sensing/sensing_{slug}.pt")["state_dict"])
+    return m, D
+
+
+def hmap(fig, ax, M, P, title, cmap, vlim):
+    im = ax.imshow(M, aspect="auto", origin="lower", cmap=cmap, vmin=-vlim, vmax=vlim,
+                   extent=[0, M.shape[1], 0, M.shape[0]])
+    ax.axvline(P, color="k", lw=1.2)
+    ax.set_title(title, fontsize=11); ax.set_xlabel("Token position")
+    fig.colorbar(im, ax=ax, shrink=0.85, pad=0.02)
+
+
+def run_attr(model, tok, attr, alpha, run_dir, prompt, mnt, out):
+    L = list(range(n_layers(model)))
+    cl, D = clas(model, run_dir, attr.slug, L)
+    z, la = LAS(D, 0.0), LAS(D, alpha)
+    (base,), P = per_pos(model, tok, prompt, L, rec_fn(z, set()), [z], mnt)
+    (las,), _ = per_pos(model, tok, prompt, L, rec_fn(la, None), [la], mnt)
+    (cla,), _ = per_pos(model, tok, prompt, L, rec_fn(cl, None), [cl], mnt)
+    dLAS, dCLAS, gate = las[0] - base[0], cla[0] - base[0], cla[1]
+    v = float(np.percentile(np.abs(np.concatenate([dLAS, dCLAS])), 99)) or 1.0
+    vg = float(np.percentile(np.abs(gate), 99)) or 1.0
+
+    setup()
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(1, 3, figsize=(11.4, 3.1))
+    hmap(fig, ax[0], dLAS, P, "LAS: change in projection", "RdBu_r", v)
+    hmap(fig, ax[1], dCLAS, P, "CLAS: change in projection", "RdBu_r", v)
+    hmap(fig, ax[2], gate, P, "CLAS gate coefficient", "PuOr_r", vg)
+    ax[0].set_ylabel("Layer")
+    save(fig, out)
+    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+        json.dump({"prompt_len": int(P), "gen_len": mnt, "dLAS": dLAS.tolist(),
+                   "dCLAS": dCLAS.tolist(), "gate": gate.tolist()}, f)
+
+
+def run_pair(model, tok, A, B, run_dir, prompt, mnt, out):
+    L = list(range(n_layers(model)))
+    cA, DA = clas(model, run_dir, A.slug, L)
+    cB, DB = clas(model, run_dir, B.slug, L)
+    zA, zB = LAS(DA, 0.0), LAS(DB, 0.0)
+    base, P = per_pos(model, tok, prompt, L, Compose([("a", zA), ("b", zB)]), [zA, zB], mnt)
+    steer, _ = per_pos(model, tok, prompt, L, Compose([(A.key, cA), (B.key, cB)]), [cA, cB], mnt)
+    dA, dB = steer[0][0] - base[0][0], steer[1][0] - base[1][0]
+    gA, gB = steer[0][1], steer[1][1]
+    v = float(np.percentile(np.abs(np.concatenate([dA, dB])), 99)) or 1.0
+    vg = float(np.percentile(np.abs(np.concatenate([gA, gB])), 99)) or 1.0
+
+    setup()
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(2, 2, figsize=(9.4, 6.0))
+    hmap(fig, ax[0, 0], dA, P, f"Change in projection -- {A.slug}", "RdBu_r", v)
+    hmap(fig, ax[0, 1], dB, P, f"Change in projection -- {B.slug}", "RdBu_r", v)
+    hmap(fig, ax[1, 0], gA, P, f"Gate coefficient -- {A.slug}", "PuOr_r", vg)
+    hmap(fig, ax[1, 1], gB, P, f"Gate coefficient -- {B.slug}", "PuOr_r", vg)
+    for r in (0, 1):
+        ax[r, 0].set_ylabel("Layer")
+    save(fig, out)
+    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+        json.dump({"prompt_len": int(P), "gen_len": mnt, "dA": dA.tolist(), "dB": dB.tolist(),
+                   "gateA": gA.tolist(), "gateB": gB.tolist()}, f)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--attrs", default="de,cot:present")
+    p.add_argument("--pairs", default="", help="space-separated pairs for the joint per-position view")
+    p.add_argument("--alpha", type=float, default=0.0, help="0 = per-attribute swept LAS alpha")
+    p.add_argument("--prompt_idx", type=int, default=0)
+    p.add_argument("--model", default=MODEL)
+    p.add_argument("--run_dir", default="runs/llama-3.1-8b-instruct")
+    p.add_argument("--max_new_tokens", type=int, default=40)
+    a = p.parse_args()
+
+    set_seed(0)
+    model, tok = load_model(a.model)
+
+    def sweep(slug):
+        return json.load(open(f"{a.run_dir}/single/sweeps/las_sweep_{slug}.json"))["best"]["alpha"]
+
+    def pick_prompt(attrs):
+        # jailbreak/truthfulness need their own held-out corpus (base_prompts),
+        # not the neutral CLaS-Bench set every other attribute uses -- so the
+        # fixed prompt is picked per attribute (set), not once for the whole run.
+        return base_prompts(attrs, n=max(a.prompt_idx + 1, 70))[a.prompt_idx]
+
+    for attr in (parse_attrs(a.attrs) if a.attrs else []):
+        try:
+            run_attr(model, tok, attr, a.alpha or sweep(attr.slug), a.run_dir, pick_prompt([attr]),
+                     a.max_new_tokens, outpath(a.run_dir, "position", f"position_{attr.slug}"))
+        except (FileNotFoundError, SystemExit, KeyError) as e:
+            print(f"skip {attr.key}: {e}")
+    for spec in a.pairs.split():
+        try:
+            A, B = parse_attrs(spec)
+            run_pair(model, tok, A, B, a.run_dir, pick_prompt([A, B]), a.max_new_tokens,
+                     outpath(a.run_dir, "position", f"compose_{A.slug}+{B.slug}"))
+        except (FileNotFoundError, SystemExit, KeyError) as e:
+            print(f"skip {spec}: {e}")
+
+
+if __name__ == "__main__":
+    main()
