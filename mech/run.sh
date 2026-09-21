@@ -1,7 +1,7 @@
 #!/bin/bash
 # Mechanistic figures for "Why does (Compositional) Steering Work?".
 # Read-only over artefacts run.sh / run-comp.sh produced for $MODEL (default
-# Llama-3.1-8B-Instruct; override MODEL=... for any other trained model). Every
+# Llama-3.2-3B-Instruct; override MODEL=... for any other trained model). Every
 # quantity is traced over prompt tokens and generated tokens; figures land in
 # per-experiment subfolders under runs/<model>/mech/{contextual,bounds,compose,position}/.
 set -euo pipefail
