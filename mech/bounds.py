@@ -16,7 +16,7 @@ import sys
 sys.path.insert(0, ".")
 from attributes import instruction, parse_attrs  # noqa: E402
 from steering import CLAS, LAS  # noqa: E402
-from utils import MODEL, load_model, load_pt, n_layers, set_seed  # noqa: E402
+from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
 from mech._probes import base_prompts  # noqa: E402
 from mech._style import C, PHASE_LABEL, outpath, save, setup  # noqa: E402
 from mech._trace import trace, zero_probe  # noqa: E402
@@ -112,11 +112,12 @@ def main():
     p.add_argument("--attrs", default="de,cot:present")
     p.add_argument("--alpha", type=float, default=0.0, help="0 = per-attribute swept LAS alpha")
     p.add_argument("--model", default=MODEL)
-    p.add_argument("--run_dir", default="runs/llama-3.1-8b-instruct")
+    p.add_argument("--run_dir", default="", help="default: runs/<slug of --model>")
     p.add_argument("--limit", type=int, default=48)
     p.add_argument("--max_new_tokens", type=int, default=32)
     p.add_argument("--batch_size", type=int, default=48)
     a = p.parse_args()
+    a.run_dir = a.run_dir or run_dir_for(a.model)
 
     set_seed(0)
     model, tok = load_model(a.model)
