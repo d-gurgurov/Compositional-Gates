@@ -1,11 +1,15 @@
 #!/bin/bash
 set -euo pipefail
 
+# Offline by default: everything (models, judges, teachers, datasets) is already in
+# the local HF cache, and going to the Hub anyway costs a request per load that gets
+# rate-limited (429) when several runs share the cluster. First use of a model or
+# dataset that is not cached yet needs OFFLINE=0 ./run.sh (or ./run-comp.sh).
+OFFLINE="${OFFLINE:-1}"
+if [ "$OFFLINE" = 1 ]; then export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1; fi
+
 # pip install -r requirements.txt
 # pip install -U accelerate
-
-HF_TOKEN=***
-hf auth login --token $HF_TOKEN
 
 # ---- config -------------------------------------------------------------
 # MODELS: every model this runs against, one full pass each. Override with
@@ -24,6 +28,8 @@ MODELS_DEFAULT=(
   # Qwen/Qwen2.5-7B-Instruct
   # Qwen/Qwen2.5-14B-Instruct
   # meta-llama/Llama-3.2-3B-Instruct
+  # google/gemma-2-2b-it
+  # google/gemma-2-9b-it
 )
 IFS=' ' read -r -a MODELS <<< "${MODELS:-${MODELS_DEFAULT[*]}}"
 
@@ -78,8 +84,9 @@ EVAL_LIMIT_ARGS=(); [ -n "$EVAL_LIMIT" ] && EVAL_LIMIT_ARGS=(--limit "$EVAL_LIMI
 # Toggle at call time: DISTILL_TEACHER= ./run-comp.sh
 DISTILL_TEACHER=${DISTILL_TEACHER-Qwen/Qwen3-30B-A3B-Instruct-2507}
 # LAS alpha is an absolute magnitude added at every layer; its effective push
-# depends on the model's own residual-stream scale (~15-20x larger on Qwen than
-# Llama, see MECH.md's bounds.py), so the grid range is picked per model family.
+# depends on the model's own residual-stream scale (~7x larger on Qwen than
+# Llama; up to ~35x on Gemma-2), so the grid range is set per model in the case
+# block in the model loop below.
 ALPHA_MIN_LLAMA=0.25; ALPHA_MAX_LLAMA=1.0
 ALPHA_MIN_QWEN=2.0;   ALPHA_MAX_QWEN=5.0
 LR_B_LLAMA="${LR_B_LLAMA:-1e-1}"
@@ -98,13 +105,18 @@ SENSE_ARGS="--n_train 60 --n_val 20 --steps $SENSE_STEPS --accum 0"
 # compose_eval.py). sensing_joint.py/sensing_sequential.py (jointclas/
 # sequential below) have no --anchor option, so those only sweep lr_w. Bias lr
 # (LR_B below) stays fixed across every candidate.
-SENSE_LR_W="${SENSE_LR_W:-3e-4 1e-3 3e-3}"
-SENSE_ANCHORS="${SENSE_ANCHORS:-0.0 0.25 0.5 1.0}"
+# Defaults are per model family (set in the model loop below: llama/qwen hand-tuned,
+# others from residual norm); export SENSE_LR_W="..." to override for every model.
+ENV_SENSE_LR_W="${SENSE_LR_W:-}"
+# Anchor-weight grid: per model family in the loop below; export
+# SENSE_ANCHORS="..." to override for every model.
+ENV_SENSE_ANCHORS="${SENSE_ANCHORS:-}"
 # Fixed CLAS anchor_target shared by every attribute (language or combo),
 # instead of that attribute's own swept LAS alpha -- matches run.sh's
 # SENSE_ANCHOR_TARGET (keeps the gate's prior consistent across attributes
 # rather than outliers anchoring toward a weaker per-attribute value).
-SENSE_ANCHOR_TARGET="${SENSE_ANCHOR_TARGET:-0.5}"
+# Default is per model family (model loop below); same override rule as SENSE_LR_W.
+ENV_SENSE_ANCHOR_TARGET="${SENSE_ANCHOR_TARGET:-}"
 # jointclas gates are warm-started from their single-attribute sensing_<slug>.pt
 # by default (prevents one attribute being trained away, e.g. ja in ja+cot).
 # Set JOINT_INIT_SINGLE=0 for the cold zero-init ablation.
@@ -237,14 +249,35 @@ for MODEL in "${MODELS[@]}"; do
   [ "$JOINT_INIT_SINGLE" = 1 ] && JOINT_ARGS="--init_single --sens_dir $SENS" || JOINT_ARGS=""
   DISTILL=$R/distill   # shared across combos
   DDATA=${GOLD:-$DISTILL}   # gate targets: shared gold set if a teacher was set, else self-distill
+  # Scale-dependent hyperparameters, set by hand from each model's median residual
+  # norm ||h|| (python calibrate_alpha.py --model <id>). Alpha grid = N_ALPHA
+  # equidistant points, top ~0.2-0.4x the p10 (early-layer) ||h|| -- the median
+  # is misleading since alpha is added at every layer and norms grow with depth
+  # (Gemma-2-9B degenerates at ~20; sweep-checked on es/ar);
+  # CLAS anchor target = the grid's 2nd point (Llama 0.5 of 0.25-1, Qwen 3 of
+  # 2-5); LR_B is Llama's 1e-1 at low norm and Qwen's 5e-1 for every model above
+  # the Llamas; the sensing lr_w grid starts higher as ||h|| grows. SENSE_LR_W / SENSE_ANCHOR_TARGET from
+  # the environment win. Median (p10) ||h||: llama-3.1-8b 9 (2.5), llama-3.2-3b
+  # 11 (3), qwen2.5-3b/7b 54/62 (21/19), gemma-2-2b 206 (74), gemma-2-9b 319 (76).
+  FAM_SENSE_ANCHORS="0.0 0.25 0.5 1.0"
   case "$SLUG" in
-    qwen*) ALPHA_MIN=$ALPHA_MIN_QWEN; ALPHA_MAX=$ALPHA_MAX_QWEN; LR_B=$LR_B_QWEN ;;
-    *)     ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA ;;
+    llama*)          ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA
+                     FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
+    qwen*)           ALPHA_MIN=$ALPHA_MIN_QWEN;  ALPHA_MAX=$ALPHA_MAX_QWEN;  LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="3e-3 1e-2 3e-2"; FAM_ANCHOR_TARGET=3.0 ;;
+    gemma-2-2b*)     ALPHA_MIN=4; ALPHA_MAX=16; LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=8 ;;
+    gemma-2-9b*)     ALPHA_MIN=4; ALPHA_MAX=16; LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=8 ;;
+    *) echo "no hand-set alpha/lr/anchor values for $SLUG: measure ||h|| with calibrate_alpha.py and add a case" >&2; exit 1 ;;
   esac
+  SENSE_LR_W="${ENV_SENSE_LR_W:-$FAM_SENSE_LR_W}"
+  SENSE_ANCHOR_TARGET="${ENV_SENSE_ANCHOR_TARGET:-$FAM_ANCHOR_TARGET}"
+  SENSE_ANCHORS="${ENV_SENSE_ANCHORS:-$FAM_SENSE_ANCHORS}"
   # verbosity's diff-in-means direction is weak: give its LAS grid 2x the family
   # ceiling (matches run.sh alpha_max_for). Others use the family ALPHA_MAX.
   alpha_max_for() { case "$1" in verbosity:*) awk "BEGIN{print $ALPHA_MAX*2}" ;; *) echo "$ALPHA_MAX" ;; esac; }
-  echo "########## model: $MODEL (alpha grid $ALPHA_MIN-$ALPHA_MAX, lr_b $LR_B) ##########"
+  echo "########## model: $MODEL (alpha grid $ALPHA_MIN-$ALPHA_MAX, lr_b $LR_B, lr_w [$SENSE_LR_W], anchor_target $SENSE_ANCHOR_TARGET, anchor weights [$SENSE_ANCHORS]) ##########"
 
   # best constant alpha for one attribute -- reuses single/sweeps/las_sweep_<slug>.json
   # (shared with run.sh) if it's already there, else sweeps and caches it now. Every
