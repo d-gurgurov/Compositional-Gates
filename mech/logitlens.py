@@ -22,7 +22,7 @@ sys.path.insert(0, ".")
 from attributes import instruction, parse_attrs  # noqa: E402
 from directions import collect  # noqa: E402
 from steering import CLAS, LAS  # noqa: E402
-from utils import MODEL, load_model, load_pt, n_layers, set_seed  # noqa: E402
+from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
 from mech._probes import base_prompts  # noqa: E402
 from mech._style import C, outpath, save, setup  # noqa: E402
 from mech._trace import rec_fn  # noqa: E402
@@ -36,10 +36,14 @@ def best_alpha(run_dir, slug):
 def lens(model, H, L):
     """H: {layer: (N, k)} last-token residuals -> (N, L, V) log-probs per layer."""
     dev = model.lm_head.weight.device
+    cap = getattr(model.config, "final_logit_softcapping", None)  # Gemma-2: tanh-capped logits
     out = []
     for l in L:
         h = H[l].to(dev, model.lm_head.weight.dtype)
-        out.append(F.log_softmax(model.lm_head(model.model.norm(h)).float(), dim=-1))
+        logits = model.lm_head(model.model.norm(h)).float()
+        if cap:
+            logits = cap * torch.tanh(logits / cap)
+        out.append(F.log_softmax(logits, dim=-1))
     return torch.stack(out, 1)  # (N, L, V)
 
 
@@ -84,10 +88,11 @@ def main():
     p.add_argument("--attrs", default="de,cot:present")
     p.add_argument("--alpha", type=float, default=0.0)
     p.add_argument("--model", default=MODEL)
-    p.add_argument("--run_dir", default="runs/llama-3.1-8b-instruct")
+    p.add_argument("--run_dir", default="", help="default: runs/<slug of --model>")
     p.add_argument("--limit", type=int, default=24)
     p.add_argument("--batch_size", type=int, default=24)
     a = p.parse_args()
+    a.run_dir = a.run_dir or run_dir_for(a.model)
     set_seed(0)
     model, tok = load_model(a.model)
     for attr in parse_attrs(a.attrs):
