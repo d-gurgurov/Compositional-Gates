@@ -17,6 +17,11 @@ def model_slug(name: str) -> str:
     return name.rstrip("/").split("/")[-1].lower()
 
 
+def run_dir_for(model: str) -> str:
+    """Default runs/ directory of a model (what run.sh / run-comp.sh write to)."""
+    return f"runs/{model_slug(model)}"
+
+
 def eot_token_id(tok):
     """End-of-turn token id for training targets, across chat templates.
 
@@ -46,6 +51,9 @@ def load_model(name: str = MODEL, dtype=torch.bfloat16, device_map="auto",
     tok.padding_side = "left"  # required: we read/steer the last position
     if tok.pad_token is None:
         tok.pad_token = tok.eos_token
+    if attn_implementation is None and "gemma-2" in name.lower():
+        # Gemma-2 soft-caps attention logits, which sdpa silently ignores.
+        attn_implementation = "eager"
     kw = {"attn_implementation": attn_implementation} if attn_implementation else {}
     model = AutoModelForCausalLM.from_pretrained(name, torch_dtype=dtype, device_map=device_map, **kw)
     model.eval().requires_grad_(False)
