@@ -135,14 +135,40 @@ def steer_set(lang="de", n_train=10, n_val=10, seed=1, **kw):
     return items[:n_train], items[n_train : n_train + n_val]
 
 
-def clasbench(lang: str = "de"):
-    """-> list of dicts with question_id / question, sorted by question_id."""
+def _load_clasbench(lang: str):
     try:
-        ds = load_dataset("DGurgurov/CLaS-Bench", split=lang)
+        return load_dataset("DGurgurov/CLaS-Bench", split=lang)
     except Exception:
-        ds = load_dataset("DGurgurov/CLaS-Bench", data_dir=lang, split="train")
+        return load_dataset("DGurgurov/CLaS-Bench", data_dir=lang, split="train")
+
+
+def clasbench(lang: str = "de"):
+    """-> list of dicts with question_id / question, sorted by question_id.
+
+    Cached as json under $CLASBENCH_CACHE (default .cache/clasbench/), so parallel
+    runs don't re-query the Hub for every language on every call (which trips its
+    429 rate limit); a failed Hub call is retried with backoff.
+    """
+    import json, os, time
+    from pathlib import Path
+    cache = Path(os.environ.get("CLASBENCH_CACHE", ".cache/clasbench")) / f"{lang}.json"
+    if cache.exists():
+        return json.loads(cache.read_text())
+    for attempt in range(6):
+        try:
+            ds = _load_clasbench(lang)
+            break
+        except Exception:
+            if attempt == 5:
+                raise
+            time.sleep(15 * 2 ** attempt)
     rows = [{"question_id": r["question_id"], "question": r["question"], "id": r["id"]} for r in ds]
-    return sorted(rows, key=lambda r: r["question_id"])
+    rows = sorted(rows, key=lambda r: r["question_id"])
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(rows, ensure_ascii=False))
+    os.replace(tmp, cache)
+    return rows
 
 
 def arditi(kind="harmful", split="train", n=None):
