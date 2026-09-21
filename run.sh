@@ -1,8 +1,12 @@
 #!/bin/bash
 set -euo pipefail
 
-HF_TOKEN=***
-hf auth login --token $HF_TOKEN
+# Offline by default: everything (models, judges, teachers, datasets) is already in
+# the local HF cache, and going to the Hub anyway costs a request per load that gets
+# rate-limited (429) when several runs share the cluster. First use of a model or
+# dataset that is not cached yet needs OFFLINE=0 ./run.sh (or ./run-comp.sh).
+OFFLINE="${OFFLINE:-1}"
+if [ "$OFFLINE" = 1 ]; then export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSFORMERS_OFFLINE=1; fi
 
 # ---- config -------------------------------------------------------------
 MODELS_DEFAULT=(
@@ -11,6 +15,8 @@ MODELS_DEFAULT=(
 #   Qwen/Qwen2.5-7B-Instruct
 #   Qwen/Qwen2.5-14B-Instruct
 #   meta-llama/Llama-3.2-3B-Instruct
+#   google/gemma-2-2b-it
+#   google/gemma-2-9b-it
 )
 IFS=' ' read -r -a MODELS <<< "${MODELS:-${MODELS_DEFAULT[*]}}"
 
@@ -28,6 +34,18 @@ selfdistill_only() { case "$1" in jailbreak:present|toxicity:toxic) return 0 ;; 
 # behaviours section (reuses cached language directions/sensing). Mutually exclusive.
 LANGS_ONLY="${LANGS_ONLY:-0}"
 BEHAVIORS_ONLY="${BEHAVIORS_ONLY:-0}"
+# SWEEP_ONLY=1 -> sanity-check the per-model alpha grid: extract directions (for
+# all of LANGS, since the multi-language probe contrasts against them), then run
+# only the LAS alpha sweep for SWEEP_LANGS and stop. Sweeps land in the normal
+# cache (single/sweeps/las_sweep_<lang>.json), so a later full run reuses them
+# (delete a file to redo it after changing the grid). Implies LANGS_ONLY=1.
+SWEEP_ONLY="${SWEEP_ONLY:-0}"
+SWEEP_LANGS="${SWEEP_LANGS:-es ar}"
+# RUN_LANGS: restrict the language loop (and its table) to these languages while
+# directions are still extracted for all of LANGS, e.g. RUN_LANGS="es ar" LANGS_ONLY=1
+# to try CLAS on two languages. SWEEP_ONLY defaults it to SWEEP_LANGS.
+RUN_LANGS="${RUN_LANGS:-}"
+[ "$SWEEP_ONLY" = 1 ] && { LANGS_ONLY=1; [ -n "$RUN_LANGS" ] || RUN_LANGS="$SWEEP_LANGS"; }
 # CLAS_ONLY=1 -> in the language loop, retrain only the sensing vector + CLAS eval
 # (+ analyze/table), reusing cached directions/sweeps/LAS/prompt from a prior run.
 CLAS_ONLY="${CLAS_ONLY:-0}"
@@ -58,8 +76,12 @@ SENSE_ARGS="--n_train 60 --n_val 20 --steps $SENSE_STEPS --accum 0"
 # (LSS for languages, HM for behaviours) is kept. Bias lr (LR_B below) stays
 # fixed across every candidate and every attribute. anchor=0.0 in the grid is
 # the plain-CE ablation, so the sweep can also conclude "no anchor" is best.
-SENSE_LR_W="${SENSE_LR_W:-3e-4 1e-3 3e-3}"
-SENSE_ANCHORS="${SENSE_ANCHORS:-0.0 0.25 0.5 1.0}"
+# Defaults are per model family (set in the model loop below: llama/qwen hand-tuned,
+# others from residual norm); export SENSE_LR_W="..." to override for every model.
+ENV_SENSE_LR_W="${SENSE_LR_W:-}"
+# Anchor-weight grid: per model family in the loop below; export
+# SENSE_ANCHORS="..." to override for every model.
+ENV_SENSE_ANCHORS="${SENSE_ANCHORS:-}"
 # SENSE_ANCHOR_FINAL: if set, linearly decay the anchor weight from SENSE_ANCHOR
 # down to this value over training instead of holding it constant (imitate LAS
 # early, then let the gate deviate wherever CE rewards it). Empty = no annealing.
@@ -77,7 +99,8 @@ VAR_REG_ARGS=()
 # A per-attribute target let outlier languages (e.g. ko/ar swept to 0.25 while
 # most land on 0.5) anchor toward a weaker value and degrade; anchoring
 # everyone toward the same constant keeps the gate's prior consistent.
-SENSE_ANCHOR_TARGET="${SENSE_ANCHOR_TARGET:-0.5}"
+# Default is per model family (model loop below); same override rule as SENSE_LR_W.
+ENV_SENSE_ANCHOR_TARGET="${SENSE_ANCHOR_TARGET:-}"
 JUDGE_MODEL=Qwen/Qwen3-8B
 JUDGE="--judge $JUDGE_MODEL"
 # jailbreak eval + on-target filtering go through Qwen3Guard-Gen-8B
@@ -107,8 +130,9 @@ EVAL_LIMIT_ARGS=(); [ -n "$EVAL_LIMIT" ] && EVAL_LIMIT_ARGS=(--limit "$EVAL_LIMI
 DISTILL_TEACHER=${DISTILL_TEACHER-Qwen/Qwen3-30B-A3B-Instruct-2507}
 
 # LAS alpha is an absolute magnitude added at every layer; its effective push
-# depends on the model's own residual-stream scale (~15-20x larger on Qwen than
-# Llama, see MECH.md's bounds.py), so the grid range is picked per model family.
+# depends on the model's own residual-stream scale (~7x larger on Qwen than
+# Llama; up to ~35x on Gemma-2), so the grid range is set per model in the case
+# block in the model loop below.
 ALPHA_MIN_LLAMA=0.25; ALPHA_MAX_LLAMA=1.0
 ALPHA_MIN_QWEN=2.0;   ALPHA_MAX_QWEN=5.0
 LR_B_LLAMA="${LR_B_LLAMA:-1e-1}";      LR_B_QWEN="${LR_B_QWEN:-5e-1}"
@@ -191,13 +215,34 @@ for MODEL in "${MODELS[@]}"; do
   DISTILL=$R/distill   # all above shared with run-comp.sh
   DDATA=${GOLD:-$DISTILL}   # gate targets: shared gold set if a teacher was set, else self-distill
   S=$R/single
+  # Scale-dependent hyperparameters, set by hand from each model's median residual
+  # norm ||h|| (python calibrate_alpha.py --model <id>). Alpha grid = N_ALPHA
+  # equidistant points, top ~0.2-0.4x the p10 (early-layer) ||h|| -- the median
+  # is misleading since alpha is added at every layer and norms grow with depth
+  # (Gemma-2-9B degenerates at ~20; sweep-checked on es/ar);
+  # CLAS anchor target = the grid's 2nd point (Llama 0.5 of 0.25-1, Qwen 3 of
+  # 2-5); LR_B is Llama's 1e-1 at low norm and Qwen's 5e-1 for every model above
+  # the Llamas; the sensing lr_w grid starts higher as ||h|| grows. SENSE_LR_W / SENSE_ANCHOR_TARGET from
+  # the environment win. Median (p10) ||h||: llama-3.1-8b 9 (2.5), llama-3.2-3b
+  # 11 (3), qwen2.5-3b/7b 54/62 (21/19), gemma-2-2b 206 (74), gemma-2-9b 319 (76).
+  FAM_SENSE_ANCHORS="0.0 0.25 0.5 1.0"
   case "$SLUG" in
-    qwen*) ALPHA_MIN=$ALPHA_MIN_QWEN; ALPHA_MAX=$ALPHA_MAX_QWEN; LR_B=$LR_B_QWEN ;;
-    *)     ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA ;;
+    llama*)          ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA
+                     FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
+    qwen*)           ALPHA_MIN=$ALPHA_MIN_QWEN;  ALPHA_MAX=$ALPHA_MAX_QWEN;  LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="3e-3 1e-2 3e-2"; FAM_ANCHOR_TARGET=3.0 ;;
+    gemma-2-2b*)     ALPHA_MIN=4; ALPHA_MAX=16; LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=8 ;;
+    gemma-2-9b*)     ALPHA_MIN=4; ALPHA_MAX=16; LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=8 ;;
+    *) echo "no hand-set alpha/lr/anchor values for $SLUG: measure ||h|| with calibrate_alpha.py and add a case" >&2; exit 1 ;;
   esac
+  SENSE_LR_W="${ENV_SENSE_LR_W:-$FAM_SENSE_LR_W}"
+  SENSE_ANCHOR_TARGET="${ENV_SENSE_ANCHOR_TARGET:-$FAM_ANCHOR_TARGET}"
+  SENSE_ANCHORS="${ENV_SENSE_ANCHORS:-$FAM_SENSE_ANCHORS}"
   # verbosity's diff-in-means direction is subtle: give its grid search 2x headroom.
   alpha_max_for() { case "$1" in verbosity:*) awk "BEGIN{print $ALPHA_MAX*2}" ;; *) echo "$ALPHA_MAX" ;; esac; }
-  echo "########## model: $MODEL (alpha grid $ALPHA_MIN-$ALPHA_MAX, lr_b $LR_B) ##########"
+  echo "########## model: $MODEL (alpha grid $ALPHA_MIN-$ALPHA_MAX, lr_b $LR_B, lr_w [$SENSE_LR_W], anchor_target $SENSE_ANCHOR_TARGET, anchor weights [$SENSE_ANCHORS]) ##########"
 
   if [ "$BEHAVIORS_ONLY" != 1 ]; then
   # 1. steering directions for every language (English negatives are shared) --
@@ -209,6 +254,7 @@ for MODEL in "${MODELS[@]}"; do
   fi
 
   for L in $LANGS; do
+    if [ -n "$RUN_LANGS" ] && [[ " $RUN_LANGS " != *" $L "* ]]; then continue; fi
     echo "===== $L ====="
     E=$S/eval/$L; A=$S/alphas/$L; mkdir -p "$E" "$A"
     D="$DIRS/directions_$L.pt"
@@ -223,6 +269,7 @@ for MODEL in "${MODELS[@]}"; do
     [ -f "$SW" ] || python sweep_las.py --lang "$L" --model "$MODEL" --directions "$D" \
         --alpha_min "$ALPHA_MIN" --alpha_max "$ALPHA_MAX" --n_alpha "$N_ALPHA" \
         --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" "${N_TUNE_ARGS[@]}" $JUDGE --out "$SW"
+    if [ "$SWEEP_ONLY" = 1 ]; then continue; fi
     BEST=$(python -c "import json;print(json.load(open('$SW'))['best']['alpha'])")
     [ -f "$E/las.json" ] || python evaluate.py --lang "$L" --method las --alpha "$BEST" --model "$MODEL" \
         --directions "$D" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
@@ -277,7 +324,7 @@ for MODEL in "${MODELS[@]}"; do
   done
 
   # 4. final table: prompting vs best constant alpha vs contextual alpha
-  python table.py --langs "$(echo $LANGS | tr ' ' ,)" --eval_dir "$S/eval" \
+  [ "$SWEEP_ONLY" = 1 ] || python table.py --langs "$(echo ${RUN_LANGS:-$LANGS} | tr ' ' ,)" --eval_dir "$S/eval" \
       --out_dir "$S/tables" --model_name "$MODEL"
   fi  # BEHAVIORS_ONLY
 
