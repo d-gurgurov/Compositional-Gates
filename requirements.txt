@@ -3,6 +3,7 @@ datasets>=2.19
 huggingface_hub>=0.23
 # baseline + judge inference
 vllm==0.10.1
+accelerate
 # transformers v5 removed all_special_tokens_extended, which vllm still calls
 transformers<5
 torch
