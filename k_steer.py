@@ -165,7 +165,7 @@ def main():
     p.add_argument("--prompt_lang", default="en")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--max_new_tokens", type=int, default=256)
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--judge", default="", help="HF model id for Output Relevance")
     p.add_argument("--model", default=MODEL)
     p.add_argument("--out", default="runs/k-steer.json")
