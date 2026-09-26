@@ -51,7 +51,7 @@ def main():
     p.add_argument("--prompt_lang", default="en")
     p.add_argument("--n_tune", type=int, default=20, help="prompts used for the grid search")
     p.add_argument("--max_new_tokens", type=int, default=128)
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--judge", default="", help="HF model id for Output Relevance")
     p.add_argument("--model", default=MODEL)
     p.add_argument("--out", default="", help="default: runs/sweeps/ksteer_sweep_<slug>.json")
@@ -95,7 +95,7 @@ def main():
                 style_judges[k] = make_style_judge(k, jm)
 
     rows = []
-    for alpha in np.linspace(a.alpha_min, a.alpha_max, a.n_alpha):
+    for alpha in np.geomspace(a.alpha_min, a.alpha_max, a.n_alpha):
         ksteer = KSteer(clf, list(range(len(attrs))), [float(alpha)] * len(attrs),
                         list(range(len(attrs), len(all_attrs))), [float(alpha)] * len(avoid_attrs),
                         a.steps, a.decay)
