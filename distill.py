@@ -70,7 +70,7 @@ def main():
     p.add_argument("--pool", type=int, default=0, help="generations before filtering (default 10x n)")
     p.add_argument("--judge", default="Qwen/Qwen3-8B")
     p.add_argument("--max_new_tokens", type=int, default=128)
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--pivot", default="de", help="FLORES pivot for the English source text")
     p.add_argument("--model", default=MODEL, help="student the targets are for; also the "
                    "generator when --teacher is unset (self-distillation)")
