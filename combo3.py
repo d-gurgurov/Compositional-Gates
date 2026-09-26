@@ -99,7 +99,7 @@ def main():
     p.add_argument("--judge", default="Qwen/Qwen3-8B")
     p.add_argument("--n", type=int, default=70)
     p.add_argument("--max_new_tokens", type=int, default=256)
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--out", default="")
     a = p.parse_args()
     a.out = a.out or f"{a.run_dir}/combo3_{a.prompt_lang}.csv"
