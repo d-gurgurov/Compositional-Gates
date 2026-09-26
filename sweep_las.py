@@ -39,7 +39,7 @@ def main():
     p.add_argument("--n_tune", type=int, default=20, help="prompts used for the grid search "
                    "(total for --prompt_lang en/<lang>; per source language for 'mixed')")
     p.add_argument("--max_new_tokens", type=int, default=128)
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--judge", default="", help="HF model id for Output Relevance")
     p.add_argument("--model", default=MODEL)
     p.add_argument("--out", default="", help="default: runs/sweeps/las_sweep_<slug>.json")
