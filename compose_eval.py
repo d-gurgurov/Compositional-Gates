@@ -86,7 +86,7 @@ def build_joint_compose(attrs, layers, device, dir_dir="runs/directions", joint_
     return Compose(parts)
 
 
-def route_items(attrs, prompt_lang, ref_lang, n=70):
+def route_items(attrs, prompt_lang, ref_lang, n=90):
     """Eval prompts. An EXTERNAL_EVAL behaviour (jailbreak, truthfulness) brings
     its own held-out set (harmful/harmless prompts, TruthfulQA questions); every
     other attribute set uses CLaS-Bench via eval_set (or mixed_eval_set when
@@ -172,7 +172,7 @@ def main():
                    "'mixed' = pool source questions across every language")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--max_new_tokens", type=int, default=256)
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--judge", default="", help="HF model id for Output Relevance")
     p.add_argument("--record_alphas", default="", help="dir to dump per-attribute alphas")
     p.add_argument("--model", default=MODEL)
