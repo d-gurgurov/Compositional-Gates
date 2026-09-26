@@ -70,7 +70,8 @@ def emoji_count(text):
 # the other value succeeds at <= 1-min. `metric` is the results-table column code.
 STYLES = {
     "formality": {
-        "values": {"formal": "formally", "informal": "informally"},
+        "values": {"formal": "formally, using precise and professional language",
+                   "informal": "informally, in a relaxed, conversational way"},
         "positive": "formal", "min": 0.5, "metric": "FSS",
     },
     "certainty": {
@@ -373,6 +374,16 @@ class Attribute:
                 pos.append(a)
                 neg.append(b)
             return pos, neg
+        if self.kind == "formality":
+            # unlike the other STYLES (contrasted against NONTASK_TMPL, a
+            # neutral "just respond" instruction), formality's negative is the
+            # genuine opposite pole -- "respond formally" vs "respond
+            # informally" on the same sentence -- for a cleaner formal/informal
+            # axis instead of formal-vs-neutral.
+            en = [e for e, _ in flores_parallel(pivot, n=n)]
+            other = next(v for v in STYLES["formality"]["values"] if v != self.value)
+            return ([CLAUSE_TMPL.format(text=t, clause=self.clause) for t in en],
+                    [CLAUSE_TMPL.format(text=t, clause=STYLES["formality"]["values"][other]) for t in en])
         en = [e for e, _ in flores_parallel(pivot, n=n)]
         if self.kind == "case":
             return ([CASE_TMPL.format(text=t, case=CASES[self.value][0]) for t in en],
@@ -445,7 +456,7 @@ class Attribute:
             return out
         return None
 
-    def eval_items(self, n=70):
+    def eval_items(self, n=90):
         """Held-out evaluation prompts for EXTERNAL_EVAL kinds, else None (the
         caller falls back to data.eval_set / CLaS-Bench).
 
