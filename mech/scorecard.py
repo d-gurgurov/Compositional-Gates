@@ -13,7 +13,7 @@ comparable metric.
 Method columns, by experiment (only the methods that experiment actually has):
   bounds     LAS, CLAS                          -- single attribute, no composition
   logitlens  LAS, CLAS                          -- single attribute, no composition
-  compose    LAS, CLAS-solo, CLAS-composed, CLAS-joint
+  compose    LAS, CLAS-solo, CLAS-composed, CLAS-joint, K-Steer
              LAS            = the swept constant alpha (single/sweeps/), same
                               number for every phase -- the fixed-coefficient baseline.
              CLAS-solo      = this attribute's own gate mean when steered alone
@@ -22,8 +22,14 @@ Method columns, by experiment (only the methods that experiment actually has):
                               -trained gates summed, compose.py's "joint").
              CLAS-joint     = its gate mean from gates trained together for this
                               exact pair (compose.py's "jointclas"), where present.
+             K-Steer        = projection of K-Steer's one joint gradient-step delta
+                              onto this attribute's own direction (compose.py's
+                              "ksteer") -- not a literal gate, but the comparable
+                              "how much of d_key did this method inject" quantity.
              Reading solo -> composed -> joint left to right answers "does composing
-             suppress the gate, and does joint training undo that" in one row.
+             suppress the gate, and does joint training undo that" in one row;
+             K-Steer alongside them answers "does a from-scratch classifier do any
+             better than composing or jointly training the linear gates".
 
   bounds_scores.csv      shape_match      cos(delta_method, delta_prompted) across layers
                          magnitude_ratio  ||delta_method|| / ||delta_prompted||
@@ -53,8 +59,8 @@ from mech._style import C, save, setup  # noqa: E402
 
 # one consistent color per method, reused across every plot in this file
 METHOD_COLOR = {"LAS": C[1], "CLAS": C[0], "CLAS-solo": C[4],
-                "CLAS-composed": C[0], "CLAS-joint": C[2]}
-METHOD_ORDER = ["LAS", "CLAS-solo", "CLAS-composed", "CLAS-joint", "CLAS"]
+                "CLAS-composed": C[0], "CLAS-joint": C[2], "K-Steer": C[5]}
+METHOD_ORDER = ["LAS", "CLAS-solo", "CLAS-composed", "CLAS-joint", "CLAS", "K-Steer"]
 
 
 def _cos(a, b):
@@ -153,7 +159,7 @@ def _las_alpha(run_dir, slug):
 def compose_scores(run_dir):
     """-> (rows, ortho_rows). rows: one per (pair, attr, phase, method) with
     gate_mean/gate_absmean, method in {LAS, CLAS-solo, CLAS-composed,
-    CLAS-joint}. ortho_rows: one per pair (not method-comparable)."""
+    CLAS-joint, K-Steer}. ortho_rows: one per pair (not method-comparable)."""
     rows, ortho_rows = [], []
     for f in sorted(glob.glob(f"{run_dir}/mech/compose/*.json")):
         name = os.path.basename(f)[len("compose_"):-len(".json")]
@@ -172,6 +178,7 @@ def compose_scores(run_dir):
                     continue
                 jm = _clean(joint)
                 jc = g.get(f"{tag}_jointclas")
+                ks = g.get(f"{tag}_ksteer")
                 las_a = _las_alpha(run_dir, slug)
                 solo_mean, solo_abs = _single_gate_stats(run_dir, slug, ph)
                 methods = {
@@ -183,6 +190,10 @@ def compose_scores(run_dir):
                     jca = _clean(jc)
                     if len(jca):
                         methods["CLAS-joint"] = (float(jca.mean()), float(np.abs(jca).mean()))
+                if ks is not None:
+                    ksa = _clean(ks)
+                    if len(ksa):
+                        methods["K-Steer"] = (float(ksa.mean()), float(np.abs(ksa).mean()))
                 for method, (mv, av) in methods.items():
                     if mv is None:
                         continue
