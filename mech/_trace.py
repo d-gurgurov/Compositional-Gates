@@ -8,7 +8,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from steering import LAS, BlockIntervention
+from steering import LAS, BlockIntervention, _record
 from utils import chat
 
 _KS = ("proj", "norm", "alpha")
@@ -149,6 +149,42 @@ def trace(model, tok, prompts, layers, sub, active=None, mnt=32, bs=48):
 
 def trace_joint(model, tok, prompts, layers, fn, subs, mnt=32, bs=48):
     """fn drives several subs at once (e.g. steering.Compose). -> [per-sub {phase: ...}]."""
+    ps = _prompt(model, tok, prompts, layers, fn, subs, bs)
+    gs = _gen(model, tok, prompts, layers, fn, subs, mnt, bs)
+    return [{"prompt": _summ(p), "gen": _summ(g)} for p, g in zip(ps, gs)]
+
+
+class _ProjRecorder:
+    """Passive stand-in for a Compose part: trace_ksteer's own fn populates
+    .alphas directly (via steering._record), not through a .delta method."""
+
+    def __init__(self):
+        self.alphas = None
+
+
+def trace_ksteer(model, tok, prompts, layers, ksteer, dirs, mnt=32, bs=48):
+    """K-Steer analogue of trace_joint. K-Steer applies one combined gradient
+    step, not a sum of independent per-attribute deltas, so there is no
+    literal per-attribute gate the way Compose(CLAS_A, CLAS_B) has one. The
+    comparable quantity is the projection of that one combined delta onto each
+    attribute's own (unit) direction in `dirs` -- "how much of d_key did this
+    step inject", read the same way as CLAS's a_l. -> [per-key {phase: ...}],
+    in `dirs`' key order (matches trace_joint's [per-sub ...] shape).
+    """
+    keys = list(dirs)
+    recs = {k: _ProjRecorder() for k in keys}
+
+    def fn(i, h):
+        new_h = ksteer.forward(i, h)
+        delta = (new_h - h).float()
+        for k, rec in recs.items():
+            if rec.alphas is None:
+                continue
+            d = dirs[k][i].to(h.device).float()
+            _record(rec.alphas, i, (delta * d).sum(-1), h, d)
+        return new_h
+
+    subs = [recs[k] for k in keys]
     ps = _prompt(model, tok, prompts, layers, fn, subs, bs)
     gs = _gen(model, tok, prompts, layers, fn, subs, mnt, bs)
     return [{"prompt": _summ(p), "gen": _summ(g)} for p, g in zip(ps, gs)]
