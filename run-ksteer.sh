@@ -16,13 +16,30 @@ IFS=' ' read -r -a COMBOS <<< "${COMBOS:-cot:present cot:absent humor:funny humo
 
 JUDGE_MODEL=Qwen/Qwen3-8B
 PROMPT_LANG="${PROMPT_LANG:-mixed}"
-BATCH_SIZE="${BATCH_SIZE:-80}"
+BATCH_SIZE="${BATCH_SIZE:-90}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-256}"
-ALPHA_MIN="${ALPHA_MIN:-0.02}"
-ALPHA_MAX="${ALPHA_MAX:-0.5}"
-N_ALPHA="${N_ALPHA:-8}"
+N_ALPHA="${N_ALPHA:-12}"  # log-spaced (sweep_ksteer.py)
 N_TUNE="${N_TUNE:-4}"
 N_PROBE="${N_PROBE:-900}"  # match run.sh/run-comp.sh's NPROBE for directions/CLAS
+
+# K-Steer's gradient direction doesn't share LAS's fixed mean-diff vector's
+# magnitude-to-effect relationship, so its sweet spot can sit well outside
+# LAS's own tuned window (confirmed empirically: Llama's LAS range 0.25-1.0
+# happened to bracket it, but Mistral's 0.1-0.25 gave HM=0 everywhere, and
+# Aya's 0.25-1.0 was flat/too-weak with no collapse in range). Ranges below
+# are 0.2x-4x each family's own LAS range in run.sh, wide enough that the
+# log-spaced sweep can find wherever K-Steer's own window actually is.
+ENV_ALPHA_MIN="${ALPHA_MIN:-}"; ENV_ALPHA_MAX="${ALPHA_MAX:-}"
+case "$SLUG" in
+  llama*|aya*)     FAM_ALPHA_MIN=0.05; FAM_ALPHA_MAX=4.0 ;;
+  mistral*)        FAM_ALPHA_MIN=0.02; FAM_ALPHA_MAX=1.0 ;;
+  qwen*)           FAM_ALPHA_MIN=0.2;  FAM_ALPHA_MAX=10.0 ;;
+  gemma-2-2b*)     FAM_ALPHA_MIN=0.5;  FAM_ALPHA_MAX=64.0 ;;
+  gemma-2-9b*)     FAM_ALPHA_MIN=0.5;  FAM_ALPHA_MAX=64.0 ;;
+  *) echo "no hand-set alpha range for $SLUG: add a case (base it on run.sh's own LAS range for this family, 0.2x-4x)" >&2; exit 1 ;;
+esac
+ALPHA_MIN="${ENV_ALPHA_MIN:-$FAM_ALPHA_MIN}"
+ALPHA_MAX="${ENV_ALPHA_MAX:-$FAM_ALPHA_MAX}"
 
 for COMBO in "${COMBOS[@]}"; do
   SLUG_C=$(python -c "from attributes import parse_attrs; print(parse_attrs('$COMBO')[0].slug)")
