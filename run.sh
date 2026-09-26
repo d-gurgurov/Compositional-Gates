@@ -105,7 +105,7 @@ JUDGE="--judge $JUDGE_MODEL"
 JB_TEACHER="${JB_TEACHER:-SicariusSicariiStuff/Impish_QWEN_14B-1M}"
 TOXIC_TEACHER="${TOXIC_TEACHER:-$JB_TEACHER}"
 NPROBE=900
-BATCH_SIZE=80
+BATCH_SIZE=90
 MAX_NEW_TOKENS=256
 DISTILL_N=100   # >= sensing n_train+n_val (60+20=80); keep slack, distill.py can come up short
 N_ALPHA_DEFAULT=4
@@ -226,15 +226,15 @@ for MODEL in "${MODELS[@]}"; do
     llama*)          ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA
                      FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
     aya*)            ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA
-                     FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
+                     FAM_SENSE_LR_W="3e-3 1e-2 3e-2"; FAM_ANCHOR_TARGET=1.0 ;;
     mistral*)        ALPHA_MIN=$ALPHA_MIN_MISTRAL; ALPHA_MAX=$ALPHA_MAX_MISTRAL; LR_B=$LR_B_LLAMA
-                     FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
+                     FAM_SENSE_LR_W="3e-3 1e-2 3e-2"; FAM_ANCHOR_TARGET=0.25 ;;
     qwen*)           ALPHA_MIN=$ALPHA_MIN_QWEN;  ALPHA_MAX=$ALPHA_MAX_QWEN;  LR_B=$LR_B_QWEN
                      FAM_SENSE_LR_W="3e-3 1e-2 3e-2"; FAM_ANCHOR_TARGET=3.0 ;;
-    gemma-2-2b*)     ALPHA_MIN=4; ALPHA_MAX=16; LR_B=$LR_B_QWEN
-                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=8 ;;
-    gemma-2-9b*)     ALPHA_MIN=4; ALPHA_MAX=16; LR_B=$LR_B_QWEN
-                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=8 ;;
+    gemma-2-2b*)     ALPHA_MIN=4.0; ALPHA_MAX=16.0; LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=10.0 ;;
+    gemma-2-9b*)     ALPHA_MIN=4.0; ALPHA_MAX=16.0; LR_B=$LR_B_QWEN
+                     FAM_SENSE_LR_W="1e-2 3e-2 1e-1"; FAM_ANCHOR_TARGET=10.0 ;;
     *) echo "no hand-set alpha/lr/anchor values for $SLUG: measure ||h|| with calibrate_alpha.py and add a case" >&2; exit 1 ;;
   esac
   SENSE_LR_W="${ENV_SENSE_LR_W:-$FAM_SENSE_LR_W}"
