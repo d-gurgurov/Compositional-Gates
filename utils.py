@@ -26,12 +26,12 @@ def eot_token_id(tok):
     """End-of-turn token id for training targets, across chat templates.
 
     Llama-3 ends an assistant turn with <|eot_id|>, a token distinct from
-    eos_token_id; Gemma uses <end_of_turn>, Qwen uses <|im_end|>. On a
+    eos_token_id; Gemma uses <end_of_turn>, Qwen uses <|im_end|>, Phi-3 uses <|end|>. On a
     tokenizer that doesn't define one of these, convert_tokens_to_ids returns
     unk_token_id rather than None, so that must be checked for explicitly
     before falling back to eos_token_id.
     """
-    for cand in ("<|eot_id|>", "<end_of_turn>", "<|im_end|>"):
+    for cand in ("<|eot_id|>", "<end_of_turn>", "<|im_end|>", "<|end|>"):
         tid = tok.convert_tokens_to_ids(cand)
         if tid is not None and tid != tok.unk_token_id:
             return tid
