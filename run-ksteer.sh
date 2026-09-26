@@ -22,6 +22,7 @@ ALPHA_MIN="${ALPHA_MIN:-0.02}"
 ALPHA_MAX="${ALPHA_MAX:-0.5}"
 N_ALPHA="${N_ALPHA:-8}"
 N_TUNE="${N_TUNE:-4}"
+N_PROBE="${N_PROBE:-900}"  # match run.sh/run-comp.sh's NPROBE for directions/CLAS
 
 for COMBO in "${COMBOS[@]}"; do
   SLUG_C=$(python -c "from attributes import parse_attrs; print(parse_attrs('$COMBO')[0].slug)")
@@ -33,12 +34,12 @@ for COMBO in "${COMBOS[@]}"; do
     E=$C/eval/$L
     mkdir -p "$E"
     SWJ="$SW/ksteer_${L}.json"
-    [ -f "$SWJ" ] || python sweep_ksteer.py --attrs "$ATTRS" --model "$MODEL" \
+    [ -f "$SWJ" ] || python sweep_ksteer.py --attrs "$ATTRS" --model "$MODEL" --n_probe "$N_PROBE" \
         --alpha_min "$ALPHA_MIN" --alpha_max "$ALPHA_MAX" --n_alpha "$N_ALPHA" --n_tune "$N_TUNE" \
         --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" --judge "$JUDGE_MODEL" --out "$SWJ"
     BEST=$(python -c "import json;print(json.load(open('$SWJ'))['best']['alpha'])")
     [ -f "$E/k-steer.json" ] || python k_steer.py --attrs "$ATTRS" --model "$MODEL" --alpha "$BEST" \
-        --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" --max_new_tokens "$MAX_NEW_TOKENS" \
+        --n_probe "$N_PROBE" --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" --max_new_tokens "$MAX_NEW_TOKENS" \
         --judge "$JUDGE_MODEL" --out "$E/k-steer.json"
     echo "===== $COMBO / $L done: alpha=$BEST ====="
   done
