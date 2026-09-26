@@ -23,7 +23,7 @@ from steering import CLAS, Compose  # noqa: E402
 from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
 from mech._probes import base_prompts  # noqa: E402
 from mech._style import C, PHASE_LABEL, outpath, save, setup  # noqa: E402
-from mech._trace import trace_joint  # noqa: E402
+from mech._trace import trace_joint, trace_ksteer  # noqa: E402
 
 
 def gate(t, ph, L):
@@ -148,6 +148,22 @@ def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=150, subspa
         jcA, jcB = trace_joint(model, tok, prompts, L, Compose([(A.key, kA), (B.key, kB)]), [kA, kB], mnt, bs)
     except (FileNotFoundError, SystemExit, KeyError):
         print(f"  (no jointclas gates at {jc})")
+
+    # K-Steer: one joint gradient-step intervention (its own classifier, not a
+    # composed/reused CLAS gate), traced via projection onto each attribute's
+    # own direction -- see mech._trace.trace_ksteer for why that's the
+    # comparable quantity to a_l here. Reuses the alpha sweep_ksteer.py already
+    # picked for this exact pair; skipped if that sweep hasn't run yet.
+    ksw = f"{run_dir}/compose/{B.slug}/sweeps/ksteer_{A.slug}.json"
+    ksA = ksB = None
+    try:
+        from k_steer import KSteer, train_classifier
+        best_alpha = json.load(open(ksw))["best"]["alpha"]
+        clf, _ = train_classifier(model, tok, [A, B], n_layers(model) // 2, batch_size=bs)
+        ks = KSteer(clf, [0, 1], [best_alpha, best_alpha], [], [])
+        ksA, ksB = trace_ksteer(model, tok, prompts, L, ks, {A.key: dA, B.key: dB}, mnt, bs)
+    except (FileNotFoundError, SystemExit, KeyError) as e:
+        print(f"  (no k-steer sweep at {ksw}: {e})")
     print(f"  {A.key} + {B.key}: mean|cos(d_A,d_B)| = {sum(map(abs, ortho)) / len(ortho):.3f}")
 
     setup()
@@ -157,10 +173,12 @@ def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=150, subspa
     ax[0].set_ylim(-1, 1); ax[0].set_title("Direction orthogonality (cosine)")
     for j, ph in enumerate(("prompt", "gen")):
         a = ax[j + 1]
-        for tr, ls, lw, tag in ((jA, "-", 2.2, "joint"), (jcA, ":", 2.2, "jointclas")):
+        for tr, ls, lw, tag in ((jA, "-", 2.2, "joint"), (jcA, ":", 2.2, "jointclas"),
+                                (ksA, "--", 1.8, "k-steer")):
             if tr is not None:
                 a.plot(L, gate(tr, ph, L), color=C[0], ls=ls, lw=lw, label=f"{A.slug} {tag}")
-        for tr, ls, lw, tag in ((jB, "-", 2.2, "joint"), (jcB, ":", 2.2, "jointclas")):
+        for tr, ls, lw, tag in ((jB, "-", 2.2, "joint"), (jcB, ":", 2.2, "jointclas"),
+                                (ksB, "--", 1.8, "k-steer")):
             if tr is not None:
                 a.plot(L, gate(tr, ph, L), color=C[1], ls=ls, lw=lw, label=f"{B.slug} {tag}")
         a.axhline(0, color="k", lw=0.6)
@@ -175,6 +193,9 @@ def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=150, subspa
         if jcA is not None:
             js["gate"][ph]["A_jointclas"] = gate(jcA, ph, L)
             js["gate"][ph]["B_jointclas"] = gate(jcB, ph, L)
+        if ksA is not None:
+            js["gate"][ph]["A_ksteer"] = gate(ksA, ph, L)
+            js["gate"][ph]["B_ksteer"] = gate(ksB, ph, L)
     with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
         json.dump(js, f, indent=1)
 
