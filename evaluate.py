@@ -118,7 +118,7 @@ def main():
                    "also read a non-target-language question most of the time)")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--max_new_tokens", type=int, default=256)
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--judge", default="", help="HF model id for relevance, e.g. Qwen/Qwen3-8B")
     p.add_argument("--record_alphas", default="")
     p.add_argument("--model", default=MODEL)
