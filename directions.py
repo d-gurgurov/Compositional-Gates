@@ -146,7 +146,7 @@ def main():
                    help="multi = negatives pooled across every OTHER language instead of "
                         "just English (data.probe_set)")
     p.add_argument("--layers", default="all")
-    p.add_argument("--batch_size", type=int, default=70)
+    p.add_argument("--batch_size", type=int, default=90)
     p.add_argument("--natural_dir", default="",
                    help="for --attrs: read the probe contrast from teacher-distilled "
                         "exhibited text under this dir (distill.py's gold set) instead "
