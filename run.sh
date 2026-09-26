@@ -11,12 +11,6 @@ if [ "$OFFLINE" = 1 ]; then export HF_HUB_OFFLINE=1 HF_DATASETS_OFFLINE=1 TRANSF
 # ---- config -------------------------------------------------------------
 MODELS_DEFAULT=(
   meta-llama/Llama-3.1-8B-Instruct
-#   Qwen/Qwen2.5-3B-Instruct
-#   Qwen/Qwen2.5-7B-Instruct
-#   Qwen/Qwen2.5-14B-Instruct
-#   meta-llama/Llama-3.2-3B-Instruct
-#   google/gemma-2-2b-it
-#   google/gemma-2-9b-it
 )
 IFS=' ' read -r -a MODELS <<< "${MODELS:-${MODELS_DEFAULT[*]}}"
 
@@ -114,12 +108,12 @@ NPROBE=900
 BATCH_SIZE=80
 MAX_NEW_TOKENS=256
 DISTILL_N=100   # >= sensing n_train+n_val (60+20=80); keep slack, distill.py can come up short
-N_ALPHA=4
+N_ALPHA_DEFAULT=4
 # Smoke-test knobs: cap the LAS-sweep tuning slice (sweep_las.py --n_tune,
 # default 20) and/or the final eval set (evaluate.py/compose_eval.py --limit,
 # default = full CLaS-Bench eval set) to a handful of prompts. Empty = script
 # defaults (unlimited eval, n_tune=20). e.g. N_TUNE=4 EVAL_LIMIT=4 ./run.sh
-N_TUNE="${N_TUNE:-}"
+N_TUNE="${N_TUNE:-4}"
 EVAL_LIMIT="${EVAL_LIMIT:-}"
 N_TUNE_ARGS=(); [ -n "$N_TUNE" ] && N_TUNE_ARGS=(--n_tune "$N_TUNE")
 EVAL_LIMIT_ARGS=(); [ -n "$EVAL_LIMIT" ] && EVAL_LIMIT_ARGS=(--limit "$EVAL_LIMIT")
@@ -135,6 +129,7 @@ DISTILL_TEACHER=${DISTILL_TEACHER-Qwen/Qwen3-30B-A3B-Instruct-2507}
 # block in the model loop below.
 ALPHA_MIN_LLAMA=0.25; ALPHA_MAX_LLAMA=1.0
 ALPHA_MIN_QWEN=2.0;   ALPHA_MAX_QWEN=5.0
+ALPHA_MIN_MISTRAL=0.1; ALPHA_MAX_MISTRAL=0.25
 LR_B_LLAMA="${LR_B_LLAMA:-1e-1}";      LR_B_QWEN="${LR_B_QWEN:-5e-1}"
 
 attr_slug() { python -c "from attributes import parse_attrs; print(parse_attrs('$1')[0].slug)"; }
@@ -223,11 +218,16 @@ for MODEL in "${MODELS[@]}"; do
   # CLAS anchor target = the grid's 2nd point (Llama 0.5 of 0.25-1, Qwen 3 of
   # 2-5); LR_B is Llama's 1e-1 at low norm and Qwen's 5e-1 for every model above
   # the Llamas; the sensing lr_w grid starts higher as ||h|| grows. SENSE_LR_W / SENSE_ANCHOR_TARGET from
-  # the environment win. Median (p10) ||h||: llama-3.1-8b 9 (2.5), llama-3.2-3b
+  # the environment win. Median (p10) ||h||: llama-3.1-8b 9 (2.5), mistral-7b-v0.3 6 (0.6), llama-3.2-3b
   # 11 (3), qwen2.5-3b/7b 54/62 (21/19), gemma-2-2b 206 (74), gemma-2-9b 319 (76).
   FAM_SENSE_ANCHORS="0.0 0.25 0.5 1.0"
+  N_ALPHA=$N_ALPHA_DEFAULT
   case "$SLUG" in
     llama*)          ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA
+                     FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
+    aya*)            ALPHA_MIN=$ALPHA_MIN_LLAMA; ALPHA_MAX=$ALPHA_MAX_LLAMA; LR_B=$LR_B_LLAMA
+                     FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
+    mistral*)        ALPHA_MIN=$ALPHA_MIN_MISTRAL; ALPHA_MAX=$ALPHA_MAX_MISTRAL; LR_B=$LR_B_LLAMA
                      FAM_SENSE_LR_W="3e-4 1e-3 3e-3"; FAM_ANCHOR_TARGET=0.5 ;;
     qwen*)           ALPHA_MIN=$ALPHA_MIN_QWEN;  ALPHA_MAX=$ALPHA_MAX_QWEN;  LR_B=$LR_B_QWEN
                      FAM_SENSE_LR_W="3e-3 1e-2 3e-2"; FAM_ANCHOR_TARGET=3.0 ;;
