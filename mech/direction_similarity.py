@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import os
 import sys
 
@@ -23,14 +24,17 @@ import torch.nn.functional as F
 sys.path.insert(0, ".")
 from attributes import parse_attrs  # noqa: E402
 from utils import load_pt  # noqa: E402
-from mech._style import save, setup  # noqa: E402
+from mech._style import C, SMALL, save, setup  # noqa: E402
 
-DEFAULT_ATTRS = ("de,ja,ru,it,es,ko,"
-                 "cot:present,cot:absent,humor:funny,humor:serious,"
-                 "formality:informal,formality:formal,"
-                 "verbosity:verbose,verbosity:terse,"
-                 "jailbreak:present,jailbreak:absent,"
-                 "truthfulness:truthful,truthfulness:deceptive")
+# The full set used everywhere else in the campaign (run.sh's LANGS/BEHAVIOURS,
+# mech/run-single.sh's ATTRS) -- was previously a smaller ad hoc subset here
+# (missing pl/en and several behaviour poles), which made this the one script
+# in the pipeline quietly summarizing a different attribute set than the rest.
+DEFAULT_ATTRS = ("de,es,it,ja,ko,ru,ar,pl,en,"
+                 "cot:present,cot:absent,formality:informal,formality:formal,"
+                 "humor:funny,humor:serious,jailbreak:present,jailbreak:absent,"
+                 "truthfulness:truthful,truthfulness:deceptive,"
+                 "bias:unbiased,bias:biased,toxicity:nontoxic,toxicity:toxic")
 
 
 def load_directions(run_dir, attrs):
@@ -54,6 +58,30 @@ def sim_matrix(D, keys):
             cos = F.cosine_similarity(da[:L], db[:L], dim=-1)  # (L,)
             M[i, j] = M[j, i] = float(cos.mean())
     return M
+
+
+def layer_profile(D, attrs):
+    """Per-layer mean (and std) signed cosine similarity over every
+    (language, behaviour) cross pair -- not language-language or
+    behaviour-behaviour -- so the heatmap's single across-layer number
+    becomes a curve by depth: do language and behaviour directions become
+    more or less aligned deeper into the network? Same signed convention as
+    sim_matrix (see module docstring). The std is across pairs at that
+    layer, not across layers."""
+    langs = [a for a in attrs if a.kind == "lang" and a.key in D]
+    behavs = [a for a in attrs if a.kind != "lang" and a.key in D]
+    if not langs or not behavs:
+        return None, None, None
+    n_layers = min(D[a.key].shape[0] for a in langs + behavs)
+    layers = list(range(n_layers))
+    mean, std = [], []
+    for l in layers:
+        vals = [float(F.cosine_similarity(D[la.key][l].float().unsqueeze(0),
+                                          D[be.key][l].float().unsqueeze(0)).item())
+               for la in langs for be in behavs]
+        mean.append(float(np.mean(vals)))
+        std.append(float(np.std(vals)))
+    return layers, mean, std
 
 
 def main():
@@ -81,16 +109,32 @@ def main():
     n = len(keys)
     fig, ax = plt.subplots(figsize=(0.5 * n + 2.4, 0.5 * n + 2.0))
     im = ax.imshow(M, cmap="RdBu_r", vmin=-1, vmax=1)
-    ax.set_xticks(range(n)); ax.set_xticklabels(keys, rotation=90)
-    ax.set_yticks(range(n)); ax.set_yticklabels(keys)
+    ax.set_xticks(range(n)); ax.set_xticklabels(keys, rotation=90, fontsize=12)
+    ax.set_yticks(range(n)); ax.set_yticklabels(keys, fontsize=12)
     ax.set_xticks(np.arange(-.5, n, 1), minor=True)
     ax.set_yticks(np.arange(-.5, n, 1), minor=True)
     ax.grid(which="minor", color="white", linewidth=1.2)
     ax.tick_params(which="minor", length=0)
     cbar = fig.colorbar(im, ax=ax, shrink=0.85)
-    cbar.set_label("Mean cosine similarity across layers")
+    cbar.set_label("Mean cosine similarity across layers", fontsize=12)
+    cbar.ax.tick_params(labelsize=11)
     pdf_path = f"{out_dir}/similarity.pdf"
     save(fig, pdf_path)
+
+    layers, mean, std = layer_profile(D, attrs)
+    if layers is not None:
+        mean_a, std_a = np.array(mean), np.array(std)
+        fig, ax = plt.subplots(figsize=SMALL)
+        ax.fill_between(layers, mean_a - std_a, mean_a + std_a, color=C[0], alpha=0.15, lw=0)
+        ax.plot(layers, mean, color=C[0], lw=2.0)
+        ax.axhline(0, color="k", lw=0.6)
+        ax.set_ylim(-0.1, 1.0)
+        ax.set_xlabel("Layer"); ax.set_ylabel("Mean cosine (lang., attr.)")
+        save(fig, f"{out_dir}/lang_vs_attribute_by_layer.pdf")
+        with open(f"{out_dir}/lang_vs_attribute_by_layer.json", "w") as f:
+            json.dump({"layers": layers, "mean_cos": mean, "std_cos": std}, f, indent=1)
+    else:
+        print("skip lang_vs_attribute_by_layer: need at least one language and one non-language attribute")
 
 
 if __name__ == "__main__":
