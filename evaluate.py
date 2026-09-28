@@ -18,11 +18,11 @@ from utils import (MODEL, chat, ensure_dir, load_model, load_pt, n_layers, parse
 
 
 @torch.no_grad()
-def _generate_chunk(model, tok, prompts, layers, fn, max_new_tokens):
+def _generate_chunk(model, tok, prompts, layers, fn, max_new_tokens, site="block"):
     text = [chat(tok, p) for p in prompts]
     enc = tok(text, return_tensors="pt", padding=True, add_special_tokens=False)
     enc = {k: v.to(model.device) for k, v in enc.items()}
-    with BlockIntervention(model, layers, fn=fn):
+    with BlockIntervention(model, layers, fn=fn, site=site):
         g = model.generate(
             **enc, max_new_tokens=max_new_tokens, do_sample=False,
             pad_token_id=tok.pad_token_id,
@@ -31,7 +31,7 @@ def _generate_chunk(model, tok, prompts, layers, fn, max_new_tokens):
 
 
 @torch.no_grad()
-def generate(model, tok, prompts, layers, fn=None, max_new_tokens=256, batch_size=70):
+def generate(model, tok, prompts, layers, fn=None, max_new_tokens=256, batch_size=70, site="block"):
     """Chunk prompts into batch_size-sized groups and generate.
 
     On CUDA OOM (a heavy teacher can leave just enough headroom that one
@@ -45,7 +45,7 @@ def generate(model, tok, prompts, layers, fn=None, max_new_tokens=256, batch_siz
     while i < len(prompts):
         chunk = prompts[i : i + bs]
         try:
-            outs += _generate_chunk(model, tok, chunk, layers, fn, max_new_tokens)
+            outs += _generate_chunk(model, tok, chunk, layers, fn, max_new_tokens, site)
             i += bs
         except torch.OutOfMemoryError:
             torch.cuda.empty_cache()
