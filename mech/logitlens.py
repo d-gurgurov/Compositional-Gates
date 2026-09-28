@@ -24,7 +24,7 @@ from directions import collect  # noqa: E402
 from steering import CLAS, LAS  # noqa: E402
 from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
 from mech._probes import base_prompts  # noqa: E402
-from mech._style import C, outpath, save, setup  # noqa: E402
+from mech._style import C, SMALL, disp, outpath, save, setup  # noqa: E402
 from mech._trace import rec_fn  # noqa: E402
 
 
@@ -70,12 +70,13 @@ def run_attr(model, tok, run_dir, attr, alpha, limit, bs, out):
     setup()
     import matplotlib.pyplot as plt
     st = {"baseline": (C[4], "--"), "prompted": (C[2], "--"), "LAS": (C[1], "-"), "CLAS": (C[0], "-")}
-    fig, ax = plt.subplots(figsize=(4.2, 3.2))
-    lbl = {"baseline": "Baseline", "LAS": "LAS", "CLAS": "CLAS"}
+    fig, ax = plt.subplots(figsize=SMALL)
+    lbl = {"baseline": "Baseline", "LAS": disp("LAS"), "CLAS": "CLAS"}
     for k, v in kl_p.items():
         ax.plot(L, v.cpu(), color=st[k][0], ls=st[k][1], lw=2.4, label=lbl.get(k, k))
-    ax.set_title("KL divergence from prompted"); ax.set_xlabel("Layer"); ax.set_ylabel("Nats")
-    ax.legend(fontsize=9, loc="upper left", frameon=False)
+    ax.set_xlabel("Layer"); ax.set_ylabel("KL from prompted (nats)")
+    # no legend here -- this plot sits next to the bounds plot in the paper
+    # figure, which already carries the baseline/CAA/CLAS legend
     save(fig, out)
     with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
         json.dump({"entropy": {k: v.cpu().tolist() for k, v in ent.items()},
