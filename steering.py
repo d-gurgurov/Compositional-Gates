@@ -34,10 +34,13 @@ class BlockIntervention:
     """Context manager rewriting / recording the residual output of blocks.
 
     fn(layer_idx, hidden) -> hidden. Pass fn=None for pure capture.
+    site="o_proj_in" hooks the input of each block's attention o_proj (the
+    concatenated head outputs) instead of the block output.
     """
 
-    def __init__(self, model, layers, fn=None, capture=False):
+    def __init__(self, model, layers, fn=None, capture=False, site="block"):
         self.blocks = get_blocks(model)
+        self.site = site
         self.layers = list(layers)
         self.fn, self.capture = fn, capture
         self.cache: dict[int, list[torch.Tensor]] = {l: [] for l in self.layers}
@@ -52,9 +55,21 @@ class BlockIntervention:
 
         return hook
 
+    def _pre_hook(self, idx):
+        def hook(_module, args):
+            h = args[0]
+            if self.capture:
+                self.cache[idx].append(h[:, -1].detach().float().cpu())
+            return args if self.fn is None else (self.fn(idx, h),) + args[1:]
+
+        return hook
+
     def __enter__(self):
         for i in self.layers:
-            self._handles.append(self.blocks[i].register_forward_hook(self._hook(i)))
+            if self.site == "o_proj_in":
+                self._handles.append(self.blocks[i].self_attn.o_proj.register_forward_pre_hook(self._pre_hook(i)))
+            else:
+                self._handles.append(self.blocks[i].register_forward_hook(self._hook(i)))
         return self
 
     def __exit__(self, *exc):
