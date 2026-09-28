@@ -19,7 +19,7 @@ from utils import chat, load_model, n_layers, parse_layers, save_json, set_seed,
 
 
 @torch.no_grad()
-def collect(model, tok, prompts, layers, batch_size=70, as_chat=True, fn=None):
+def collect(model, tok, prompts, layers, batch_size=70, as_chat=True, fn=None, site="block"):
     """-> {layer: (N, k) float32 tensor of last-token activations}.
 
     fn, if given, is a BlockIntervention rewrite applied at the same time as the
@@ -33,7 +33,7 @@ def collect(model, tok, prompts, layers, batch_size=70, as_chat=True, fn=None):
         text = [chat(tok, p) for p in batch] if as_chat else batch
         enc = tok(text, return_tensors="pt", padding=True, add_special_tokens=not as_chat)
         enc = {k: v.to(model.device) for k, v in enc.items()}
-        with BlockIntervention(model, layers, fn=fn, capture=True) as hooks:
+        with BlockIntervention(model, layers, fn=fn, capture=True, site=site) as hooks:
             model(**enc)
         for l, v in hooks.stacked().items():
             out[l].append(v)
