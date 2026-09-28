@@ -15,15 +15,32 @@ C = ["#0173B2", "#DE8F05", "#029E73", "#CC78BC", "#949494", "#D55E00"]
 # shared, capitalized panel labels for the two token phases every trace splits on
 PHASE_LABEL = {"prompt": "Prompt tokens", "gen": "Generated tokens"}
 
+# Display-only rename: LAS is called CAA in the paper. Internal keys, dict/JSON
+# schema, filenames, and Python identifiers everywhere else stay "LAS" -- this
+# touches only what actually gets rendered as text (legend/axis labels, LaTeX
+# table headers/captions).
+DISP = {"LAS": "CAA"}
+
+
+def disp(key):
+    return DISP.get(key, key)
+
+
+# Figures are laid out side by side in a paper figure, so they're kept small
+# and title-less by convention: the figure's place in that layout (and its
+# filename, when a multi-panel plot is split into one file per panel) carries
+# what a title would have said.
+SMALL = (2.6, 2.4)
+
 
 def setup():
     plt.rcParams.update({
-        "font.size": 13,
-        "axes.titlesize": 14,
-        "axes.labelsize": 13,
-        "xtick.labelsize": 11,
-        "ytick.labelsize": 11,
-        "legend.fontsize": 11,
+        "font.size": 10,
+        "axes.titlesize": 11,
+        "axes.labelsize": 10,
+        "xtick.labelsize": 9,
+        "ytick.labelsize": 9,
+        "legend.fontsize": 9,
         # full box border (all four spines) rather than the open ACL look
         "axes.spines.top": True,
         "axes.spines.right": True,
@@ -37,6 +54,17 @@ def setup():
         "savefig.bbox": "tight",
         "savefig.pad_inches": 0.02,
     })
+
+
+def standalone_legend(path, handles, labels, ncol=None):
+    """A tiny standalone figure holding only a legend, one row -- its own
+    file rather than stacked below (or overlapping) a plot, so it can be
+    placed anywhere independently in a LaTeX layout. `handles`/`labels`:
+    typically `ax.get_legend_handles_labels()` from a plot that has the
+    right lines/colours but never called `ax.legend()` itself."""
+    fig = plt.figure(figsize=(0.1, 0.1))
+    fig.legend(handles, labels, loc="center", ncol=ncol or len(labels), frameon=False)
+    save(fig, path)
 
 
 def outpath(run_dir, exp, name):
