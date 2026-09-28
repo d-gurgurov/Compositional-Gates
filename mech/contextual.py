@@ -13,7 +13,7 @@ import numpy as np
 sys.path.insert(0, ".")
 from analyze import load_alphas  # noqa: E402
 from attributes import parse_attrs  # noqa: E402
-from mech._style import C, outpath, save, setup  # noqa: E402
+from mech._style import C, SMALL, disp, outpath, save, setup  # noqa: E402
 
 
 def alpha_paths(run_dir, at):
@@ -39,14 +39,14 @@ def run_attr(run_dir, at, out):
 
     setup()
     import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(figsize=(4.2, 3.2))
+    fig, ax = plt.subplots(figsize=SMALL)
     ax.fill_between(ls, glo, ghi, color=C[0], alpha=0.15, lw=0)
     ax.plot(ls, gmean, color=C[0], lw=2.4, label="CLAS gate (gen)")
     ax.plot(ls, pmean, color=C[0], lw=1.3, ls=":", label="CLAS gate (prompt)")
-    ax.axhline(las_c, color=C[1], lw=2, ls="--", label="LAS alpha")
+    ax.axhline(las_c, color=C[1], lw=2, ls="--", label=f"{disp('LAS')} $\\alpha$")
     ax.axhline(0, color="k", lw=0.6)
     ax.set_xlabel("Layer"); ax.set_ylabel("Gate coefficient")
-    ax.legend(loc="best", fontsize=9)
+    ax.legend(loc="best")
     save(fig, out)
 
 
