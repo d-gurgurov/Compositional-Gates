@@ -18,7 +18,7 @@ from attributes import parse_attrs  # noqa: E402
 from steering import CLAS, LAS, Compose  # noqa: E402
 from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
 from mech._probes import base_prompts  # noqa: E402
-from mech._style import outpath, save, setup  # noqa: E402
+from mech._style import SMALL, outpath, save, setup  # noqa: E402
 from mech._trace import gen_fixed, rec_fn  # noqa: E402
 
 
@@ -44,12 +44,18 @@ def clas(model, run_dir, slug, L):
     return m, D
 
 
-def hmap(fig, ax, M, P, title, cmap, vlim):
+def hmap(M, P, cmap, vlim, out):
+    """One heatmap, one file -- no title (the filename says which panel this
+    is; see run_attr/run_pair)."""
+    setup()
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=SMALL)
     im = ax.imshow(M, aspect="auto", origin="lower", cmap=cmap, vmin=-vlim, vmax=vlim,
                    extent=[0, M.shape[1], 0, M.shape[0]])
     ax.axvline(P, color="k", lw=1.2)
-    ax.set_title(title, fontsize=11); ax.set_xlabel("Token position")
+    ax.set_xlabel("Token position"); ax.set_ylabel("Layer")
     fig.colorbar(im, ax=ax, shrink=0.85, pad=0.02)
+    save(fig, out)
 
 
 def run_attr(model, tok, attr, alpha, run_dir, prompt, mnt, out):
@@ -63,15 +69,11 @@ def run_attr(model, tok, attr, alpha, run_dir, prompt, mnt, out):
     v = float(np.percentile(np.abs(np.concatenate([dLAS, dCLAS])), 99)) or 1.0
     vg = float(np.percentile(np.abs(gate), 99)) or 1.0
 
-    setup()
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(1, 3, figsize=(11.4, 3.1))
-    hmap(fig, ax[0], dLAS, P, "LAS: change in projection", "RdBu_r", v)
-    hmap(fig, ax[1], dCLAS, P, "CLAS: change in projection", "RdBu_r", v)
-    hmap(fig, ax[2], gate, P, "CLAS gate coefficient", "PuOr_r", vg)
-    ax[0].set_ylabel("Layer")
-    save(fig, out)
-    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+    stem = out.rsplit(".", 1)[0]
+    hmap(dLAS, P, "RdBu_r", v, f"{stem}_caa.pdf")       # CAA: change in projection
+    hmap(dCLAS, P, "RdBu_r", v, f"{stem}_clas.pdf")     # CLAS: change in projection
+    hmap(gate, P, "PuOr_r", vg, f"{stem}_gate.pdf")      # CLAS gate coefficient
+    with open(f"{stem}.json", "w") as f:
         json.dump({"prompt_len": int(P), "gen_len": mnt, "dLAS": dLAS.tolist(),
                    "dCLAS": dCLAS.tolist(), "gate": gate.tolist()}, f)
 
@@ -88,17 +90,12 @@ def run_pair(model, tok, A, B, run_dir, prompt, mnt, out):
     v = float(np.percentile(np.abs(np.concatenate([dA, dB])), 99)) or 1.0
     vg = float(np.percentile(np.abs(np.concatenate([gA, gB])), 99)) or 1.0
 
-    setup()
-    import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(2, 2, figsize=(9.4, 6.0))
-    hmap(fig, ax[0, 0], dA, P, f"Change in projection -- {A.slug}", "RdBu_r", v)
-    hmap(fig, ax[0, 1], dB, P, f"Change in projection -- {B.slug}", "RdBu_r", v)
-    hmap(fig, ax[1, 0], gA, P, f"Gate coefficient -- {A.slug}", "PuOr_r", vg)
-    hmap(fig, ax[1, 1], gB, P, f"Gate coefficient -- {B.slug}", "PuOr_r", vg)
-    for r in (0, 1):
-        ax[r, 0].set_ylabel("Layer")
-    save(fig, out)
-    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+    stem = out.rsplit(".", 1)[0]
+    hmap(dA, P, "RdBu_r", v, f"{stem}_proj_{A.slug}.pdf")
+    hmap(dB, P, "RdBu_r", v, f"{stem}_proj_{B.slug}.pdf")
+    hmap(gA, P, "PuOr_r", vg, f"{stem}_gate_{A.slug}.pdf")
+    hmap(gB, P, "PuOr_r", vg, f"{stem}_gate_{B.slug}.pdf")
+    with open(f"{stem}.json", "w") as f:
         json.dump({"prompt_len": int(P), "gen_len": mnt, "dA": dA.tolist(), "dB": dB.tolist(),
                    "gateA": gA.tolist(), "gateB": gB.tolist()}, f)
 
@@ -112,6 +109,9 @@ def main():
     p.add_argument("--model", default=MODEL)
     p.add_argument("--run_dir", default="", help="default: runs/<slug of --model>")
     p.add_argument("--max_new_tokens", type=int, default=40)
+    p.add_argument("--no_trigger", action="store_true",
+                   help="use the generic CLaS-Bench prompt (base_prompts) even for a single "
+                        "attribute that has a hand-written trigger prompt in mech/_triggers.py")
     a = p.parse_args()
     a.run_dir = a.run_dir or run_dir_for(a.model)
 
@@ -122,6 +122,16 @@ def main():
         return json.load(open(f"{a.run_dir}/single/sweeps/las_sweep_{slug}.json"))["best"]["alpha"]
 
     def pick_prompt(attrs):
+        # A single attribute with a hand-written trigger prompt (mech/_triggers.py) uses
+        # that instead of the generic held-out corpus, so the per-position heatmap can be
+        # read against a known trigger phrase ("does the gate spike on these tokens?").
+        # Pairs (--pairs) have no single obvious attribute to key a trigger on, so they
+        # keep the generic prompt regardless.
+        if not a.no_trigger and len(attrs) == 1:
+            from mech._triggers import TRIGGER_PROMPTS
+            trig = TRIGGER_PROMPTS.get(attrs[0].key)
+            if trig:
+                return trig
         # jailbreak/truthfulness need their own held-out corpus (base_prompts),
         # not the neutral CLaS-Bench set every other attribute uses -- so the
         # fixed prompt is picked per attribute (set), not once for the whole run.
