@@ -22,11 +22,14 @@ from mech._style import SMALL, outpath, save, setup  # noqa: E402
 from mech._trace import gen_fixed, rec_fn  # noqa: E402
 
 
-def per_pos(model, tok, prompt, L, fn, subs, mnt):
-    """-> ([(proj[L,P+mnt], alpha[L,P+mnt]) per sub], P). Exactly mnt gen tokens, B=1."""
+def per_pos(model, tok, prompt, L, fn, subs, mnt, return_ids=False):
+    """-> ([(proj[L,P+mnt], alpha[L,P+mnt]) per sub], P[, ids]). Exactly mnt gen
+    tokens, B=1. return_ids=True also returns this run's own (prompt+generated)
+    token ids, for labeling a plot with the actual tokens under this condition's
+    steering (see gen_fixed)."""
     for s in subs:
         s.alphas = {}
-    gen_fixed(model, tok, [prompt], L, fn, mnt, 1)
+    ids = gen_fixed(model, tok, [prompt], L, fn, mnt, 1, return_ids=return_ids)
     out = []
     for s in subs:
         pr = np.array([np.concatenate([c["proj"].reshape(-1).numpy() for c in s.alphas[l]]) for l in L])
@@ -34,7 +37,8 @@ def per_pos(model, tok, prompt, L, fn, subs, mnt):
         out.append((pr, al))
     for s in subs:
         s.alphas = None
-    return out, out[0][0].shape[1] - mnt
+    P = out[0][0].shape[1] - mnt
+    return (out, P, ids[0]) if return_ids else (out, P)
 
 
 def clas(model, run_dir, slug, L):
@@ -58,13 +62,56 @@ def hmap(M, P, cmap, vlim, out):
     save(fig, out)
 
 
+def _tok_label(tok, tid):
+    """A single token id's own text, cleaned up for an axis label -- decoding
+    one id at a time (not the whole sequence) keeps it aligned one-to-one
+    with the heatmap's position columns. Whitespace-only pieces (space,
+    newline) would otherwise render as an invisible blank label."""
+    s = tok.decode([int(tid)])
+    if s == "\n":
+        return "\\n"
+    s = s.strip()
+    return s if s else "·"
+
+
+def hmap_tokens(M, P, cmap, vlim, ids, tok, out):
+    """Same heatmap as hmap, plus a second panel below it giving each
+    position's own actual token (prompt, then generated) -- so it's
+    directly readable which tokens the gate (or projection shift) spikes
+    on, not just which position index. One file, same colours/scale as the
+    plain heatmap; the token row carries no data of its own, just labels."""
+    setup()
+    import matplotlib.pyplot as plt
+    labels = [_tok_label(tok, t) for t in ids]
+    n = len(labels)
+    fig, (top, bot) = plt.subplots(
+        2, 1, figsize=(max(SMALL[0], n * 0.11), SMALL[1] + 0.9),
+        gridspec_kw={"height_ratios": [4, 1]}, sharex=True)
+    im = top.imshow(M, aspect="auto", origin="lower", cmap=cmap, vmin=-vlim, vmax=vlim,
+                    extent=[0, M.shape[1], 0, M.shape[0]])
+    top.axvline(P, color="k", lw=1.2)
+    top.set_ylabel("Layer")
+    top.tick_params(labelbottom=False)
+    fig.colorbar(im, ax=top, shrink=0.85, pad=0.02)
+
+    bot.set_xlim(0, n)
+    bot.set_xticks([i + 0.5 for i in range(n)])
+    bot.set_xticklabels(labels, rotation=90, fontsize=5, family="monospace")
+    bot.set_yticks([])
+    bot.axvline(P, color="k", lw=1.2)
+    bot.set_xlabel("Token position")
+    for side in ("top", "right", "left"):
+        bot.spines[side].set_visible(False)
+    save(fig, out)
+
+
 def run_attr(model, tok, attr, alpha, run_dir, prompt, mnt, out):
     L = list(range(n_layers(model)))
     cl, D = clas(model, run_dir, attr.slug, L)
     z, la = LAS(D, 0.0), LAS(D, alpha)
     (base,), P = per_pos(model, tok, prompt, L, rec_fn(z, set()), [z], mnt)
     (las,), _ = per_pos(model, tok, prompt, L, rec_fn(la, None), [la], mnt)
-    (cla,), _ = per_pos(model, tok, prompt, L, rec_fn(cl, None), [cl], mnt)
+    (cla,), _, gen_ids = per_pos(model, tok, prompt, L, rec_fn(cl, None), [cl], mnt, return_ids=True)
     dLAS, dCLAS, gate = las[0] - base[0], cla[0] - base[0], cla[1]
     v = float(np.percentile(np.abs(np.concatenate([dLAS, dCLAS])), 99)) or 1.0
     vg = float(np.percentile(np.abs(gate), 99)) or 1.0
@@ -73,6 +120,11 @@ def run_attr(model, tok, attr, alpha, run_dir, prompt, mnt, out):
     hmap(dLAS, P, "RdBu_r", v, f"{stem}_caa.pdf")       # CAA: change in projection
     hmap(dCLAS, P, "RdBu_r", v, f"{stem}_clas.pdf")     # CLAS: change in projection
     hmap(gate, P, "PuOr_r", vg, f"{stem}_gate.pdf")      # CLAS gate coefficient
+    # Same gate heatmap, plus the actual prompt/generated tokens below it
+    # (this run's own tokens -- CLAS steering changes what greedy decoding
+    # picks, so they're specific to this condition, not interchangeable
+    # with the baseline/CAA runs' tokens).
+    hmap_tokens(gate, P, "PuOr_r", vg, gen_ids, tok, f"{stem}_gate_tokens.pdf")
     with open(f"{stem}.json", "w") as f:
         json.dump({"prompt_len": int(P), "gen_len": mnt, "dLAS": dLAS.tolist(),
                    "dCLAS": dCLAS.tolist(), "gate": gate.tolist()}, f)
