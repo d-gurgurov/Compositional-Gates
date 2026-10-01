@@ -106,8 +106,15 @@ def main():
                         "that .pt")
     p.add_argument("--sens_dir", default="runs/sensing",
                    help="where --init_single reads the single-attribute gates")
+    p.add_argument("--init_random", action="store_true",
+                   help="ablation: cold-start each gate from small random noise instead of "
+                        "zeros (the default when --init_single is absent) or the warm-start -- "
+                        "w ~ N(0, 1/sqrt(d)) (matching a plain Linear layer's default init "
+                        "scale), b = 0. Mutually exclusive with --init_single.")
     p.add_argument("--grad_ckpt", action="store_true")
     a = p.parse_args()
+    if a.init_single and a.init_random:
+        raise SystemExit("--init_single and --init_random are mutually exclusive")
 
     attrs = parse_attrs(a.attrs)
     if len(attrs) < 2:
@@ -133,6 +140,10 @@ def main():
             blob = load_pt(f"{a.sens_dir}/sensing_{attr.slug}.pt", hint)
             m.load_state_dict(blob["state_dict"])
             m.input_norm = bool(blob.get("input_norm", False))
+        elif a.init_random:  # ablation: small random noise instead of the zero default
+            with torch.no_grad():
+                m.w.normal_(mean=0.0, std=m.w.shape[-1] ** -0.5)
+                m.b.zero_()
         clas_by_key[attr.key] = m
 
     if a.data:
