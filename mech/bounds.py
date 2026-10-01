@@ -39,6 +39,10 @@ from mech._pca import depth_layers, fit_project, scatter_contour  # noqa: E402
 from mech._style import C, SMALL, disp, outpath, save, setup, standalone_legend  # noqa: E402
 from mech._trace import rec_fn, trace, zero_probe  # noqa: E402
 
+# "instructed" is the same condition the rest of the paper calls "Prompted"
+# (just asking, no steering), but it keeps its own colourblind-safe C[2]
+# here rather than Prompted's promptcolor (#466EB4) -- that blue sits too
+# close to CLAS's C[0] (#0173B2) to tell the two lines apart on this plot.
 _ST = {"baseline": (C[4], "--"), "instructed": (C[2], "--"), "LAS": (C[1], "-"), "CLAS": (C[0], "-")}
 _COND_LABEL = {"baseline": "Baseline", "instructed": "Instructed", "LAS": disp("LAS"), "CLAS": "CLAS",
               "prompted": "Prompted"}
@@ -146,7 +150,7 @@ def capture_last(model, tok, prompts, layers, fn, mnt, bs):
     return {l: np.concatenate(v, axis=0) for l, v in out.items()}
 
 
-def pca_emd(model, tok, attr, alpha, clas, D, base_p, instr_p, mnt, bs, all_layers, plot_layers,
+def pca_emd(model, tok, attr, fn_las, fn_clas, base_p, instr_p, mnt, bs, all_layers, plot_layers,
            out_pca, out_emd):
     """PCA + EMD-vs-instructed at *every* layer in all_layers (one capture pass per
     condition covers all of them); the EMD reported in the table is the mean over
@@ -156,14 +160,20 @@ def pca_emd(model, tok, attr, alpha, clas, D, base_p, instr_p, mnt, bs, all_laye
     Anchor is "instructed" (just asking), not baseline: the question is
     whether LAS/CLAS's representation ends up somewhere different from what
     plain prompting already gets you, matching table_bounds's own choice of
-    anchor (see mech/tables.py's bounds_table)."""
+    anchor (see mech/tables.py's bounds_table).
+
+    fn_las/fn_clas: BlockIntervention-compatible steering fns for the two
+    conditions -- rec_fn(LAS(D, alpha)) / rec_fn(clas) for a single attribute
+    (the original use), or a steering.Compose(...) of several attributes'
+    modules for a composed pair (see mech/compose.py's pca_emd_pair caller),
+    so this one function covers both without duplicating the PCA/EMD code."""
     from scipy.stats import wasserstein_distance
 
     conds = {
         "baseline": capture_last(model, tok, base_p, all_layers, None, mnt, bs),
         "instructed": capture_last(model, tok, instr_p, all_layers, None, mnt, bs),
-        "LAS": capture_last(model, tok, base_p, all_layers, rec_fn(LAS(D, alpha)), mnt, bs),
-        "CLAS": capture_last(model, tok, base_p, all_layers, rec_fn(clas), mnt, bs),
+        "LAS": capture_last(model, tok, base_p, all_layers, fn_las, mnt, bs),
+        "CLAS": capture_last(model, tok, base_p, all_layers, fn_clas, mnt, bs),
     }
 
     per_layer_emd = {l: {} for l in all_layers}
@@ -224,8 +234,8 @@ def run_attr(model, tok, attr, alpha, run_dir, limit, mnt, bs, out_proj, out_nor
     plot_delta(attr, T, L, out_delta)
 
     if do_pca:
-        pca_emd(model, tok, attr, alpha, clas, D, base_p, instr_p, mnt, bs, L, depth_layers(len(L)),
-               out_pca, out_emd)
+        pca_emd(model, tok, attr, rec_fn(LAS(D, alpha)), rec_fn(clas), base_p, instr_p, mnt, bs, L,
+               depth_layers(len(L)), out_pca, out_emd)
 
 
 def main():
