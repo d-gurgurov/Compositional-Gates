@@ -15,17 +15,27 @@ _KS = ("proj", "norm", "alpha")
 
 
 @torch.no_grad()
-def gen_fixed(model, tok, prompts, layers, fn, mnt, bs):
+def gen_fixed(model, tok, prompts, layers, fn, mnt, bs, return_ids=False):
     """Greedy generation of *exactly* mnt tokens (min=max), so every condition
     yields the same number of generated positions -- EOS timing must not make
-    the recorded arrays ragged across conditions."""
+    the recorded arrays ragged across conditions.
+
+    return_ids=True also returns the full (prompt+generated) token ids per
+    prompt -- e.g. for labeling a per-position plot with the actual tokens,
+    which differ by condition since steering changes what greedy decoding
+    picks at each generated step (the prompt ids themselves don't)."""
+    all_ids = [] if return_ids else None
     for i in range(0, len(prompts), bs):
         text = [chat(tok, p) for p in prompts[i:i + bs]]
         enc = tok(text, return_tensors="pt", padding=True, add_special_tokens=False)
         enc = {k: v.to(model.device) for k, v in enc.items()}
         with BlockIntervention(model, layers, fn=fn):
-            model.generate(**enc, max_new_tokens=mnt, min_new_tokens=mnt,
-                           do_sample=False, pad_token_id=tok.pad_token_id)
+            out = model.generate(**enc, max_new_tokens=mnt, min_new_tokens=mnt,
+                                 do_sample=False, pad_token_id=tok.pad_token_id)
+        if return_ids:
+            all_ids.append(out)
+    if return_ids:
+        return torch.cat(all_ids, 0)
 
 
 def rec_fn(sub, active=None):
