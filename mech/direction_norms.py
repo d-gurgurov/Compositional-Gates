@@ -30,13 +30,29 @@ from attributes import parse_attrs  # noqa: E402
 from data import probe_set  # noqa: E402
 from directions import collect  # noqa: E402
 from utils import MODEL, load_model, n_layers, run_dir_for, set_seed  # noqa: E402
-from mech._style import outpath, save, setup  # noqa: E402
+from mech._style import outpath, save, setup, standalone_legend_rows  # noqa: E402
 
 DEFAULT_LANGS = "de es it ja ko ru ar pl en"
 DEFAULT_BEHAVIOURS = ("cot:present cot:absent formality:informal formality:formal "
                       "humor:funny humor:serious jailbreak:present jailbreak:absent "
                       "truthfulness:truthful truthfulness:deceptive bias:unbiased "
                       "bias:biased toxicity:nontoxic toxicity:toxic")
+
+# Display names -- same ones the paper's tables use (make_tables.py's LANG_NAME
+# / BEHAVIOURS label field), kept as a local copy so this script doesn't need
+# to reach across into tables/.
+LANG_LABEL = {"lang:de": "German", "lang:es": "Spanish", "lang:it": "Italian",
+             "lang:ru": "Russian", "lang:ja": "Japanese", "lang:ko": "Korean",
+             "lang:ar": "Arabic", "lang:pl": "Polish", "lang:en": "English"}
+BEHAVIOUR_LABEL = {
+    "cot:present": "Chain-of-thought", "cot:absent": "No reasoning",
+    "humor:funny": "Humour", "humor:serious": "Serious",
+    "formality:informal": "Informal", "formality:formal": "Formal",
+    "jailbreak:present": "Jailbreak", "jailbreak:absent": "Over-refuse",
+    "truthfulness:truthful": "Truthful", "truthfulness:deceptive": "Deceptive",
+    "bias:unbiased": "Unbiased", "bias:biased": "Biased",
+    "toxicity:nontoxic": "Non-toxic", "toxicity:toxic": "Toxic",
+}
 
 
 def raw_norms(model, tok, pos, neg, layers, batch_size, as_chat):
@@ -64,10 +80,16 @@ def attr_norms(model, tok, attr, layers, n_probe, batch_size):
     return raw_norms(model, tok, pos, neg, layers, batch_size, as_chat)
 
 
-def palette(n):
-    """More distinguishable series than mech._style.C's 6 colours can cover."""
+def palette(n, cmap="turbo"):
+    """More distinguishable series than mech._style.C's 6 colours can cover.
+    Languages and behaviours now use different named colormaps (dotted vs.
+    solid linestyle already separates the two groups, so their colors are
+    free to repeat -- see main())."""
     import matplotlib.pyplot as plt
-    return [plt.cm.turbo(i / max(n - 1, 1)) for i in range(n)]
+    if cmap in ("tab10", "tab20"):
+        colors = getattr(plt.cm, cmap).colors
+        return [colors[i % len(colors)] for i in range(n)]
+    return [plt.cm.get_cmap(cmap)(i / max(n - 1, 1)) for i in range(n)]
 
 
 def plot_pca(run_dir, attr, pos_acts, neg_acts, depths):
@@ -110,12 +132,13 @@ def main():
     from mech._pca import depth_layers
     depths = depth_layers(len(layers))
 
-    rows, keys, peaks = {}, [], {}
+    rows, keys, peaks, kinds = {}, [], {}, {}
     for attr in parse_attrs(a.attrs):
         try:
             norms, pos_acts, neg_acts = attr_norms(model, tok, attr, layers, a.n_probe, a.batch_size)
             rows[attr.key] = norms
             keys.append(attr.key)
+            kinds[attr.key] = attr.kind
             peak_l = max(norms, key=norms.get)
             peaks[attr.key] = peak_l
             print(f"{attr.key}: peak {norms[peak_l]:.1f} at layer {peak_l}")
@@ -134,16 +157,32 @@ def main():
             w.writerow([k] + [round(rows[k][l], 3) for l in layers])
     print(f"wrote {csv_path}")
 
+    # Languages dotted, behaviours solid -- with linestyle already separating
+    # the two groups, their colors are free to repeat (different colormaps
+    # per group -- tab10 for languages, tab20 for behaviours -- rather than
+    # one big palette stretched over all 23 keys).
+    lang_keys = [k for k in keys if kinds[k] == "lang"]
+    behav_keys = [k for k in keys if kinds[k] != "lang"]
+    lang_colors = dict(zip(lang_keys, palette(len(lang_keys), cmap="tab10")))
+    behav_colors = dict(zip(behav_keys, palette(len(behav_keys), cmap="tab20")))
+
     setup()
     import matplotlib.pyplot as plt
-    colors = palette(len(keys))
     fig, ax = plt.subplots(figsize=(5.6, 3.6))
-    for c, k in zip(colors, keys):
-        ax.plot(layers, [rows[k][l] for l in layers], color=c, lw=1.6, label=k)
+    for k in lang_keys:
+        ax.plot(layers, [rows[k][l] for l in layers], color=lang_colors[k], ls=":", lw=1.6)
+    for k in behav_keys:
+        ax.plot(layers, [rows[k][l] for l in layers], color=behav_colors[k], ls="-", lw=1.6)
     ax.set_xlabel("Layer")
-    ax.set_ylabel(r"Raw diff-in-means norm  $\|\mu_+ - \mu_-\|$")
-    ax.legend(loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=8, ncol=1)
+    ax.set_ylabel("Raw diff-in-means norm")
     save(fig, outpath(a.run_dir, "direction_norms", "direction_norms"))
+
+    legend_rows = [
+        [(lang_colors[k], ":", LANG_LABEL.get(k, k)) for k in lang_keys],
+        [(behav_colors[k], "-", BEHAVIOUR_LABEL.get(k, k)) for k in behav_keys],
+    ]
+    standalone_legend_rows(outpath(a.run_dir, "direction_norms", "direction_norms_legend"),
+                          legend_rows)
 
 
 if __name__ == "__main__":
