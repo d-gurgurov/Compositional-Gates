@@ -9,12 +9,21 @@ computed stats, no re-tracing), and gate_ratio (|joint|/|separate| per layer
 -- where joint training amplifies or dampens a gate the most). Also a
 second-orthogonal-probe subspace geometry (Marks & Tegmark-style "geometry of
 truth", adapted to composition -- see subspace_geometry): does B stay
-separable once A's steering direction is projected out? Plus a gate
-coactivation plot (see plot_coactivation): the product of A's and B's mean
-gate coefficient per layer, for the untrained composition (joint) vs. the
-jointly-trained one (jointclas) -- does training the gates together change
-whether/how much they fire at the same time, compared to just summing two
-independently-tuned gates?
+separable once A's steering direction is projected out? Plus a combined
+sign-agreement/coactivation plot (see plot_gate_behavior): does training the
+gates together change whether/how much they fire at the same time and in
+the same sense, compared to just summing two independently-tuned gates?
+
+Also, the composed analogue of bounds.py/logitlens.py's single-attribute
+characterization: baseline / both-attributes-instructed / CAA-composed (two
+independently-tuned constant alphas, summed) / CLAS-composed (the two trained
+gates, summed -- the same construction the gate-composition analysis above
+already uses) -- see bounds_pair (projection/norm/delta, plus PCA+EMD-vs-
+instructed) and logitlens_pair (KL-from-prompted). Each attribute in the pair
+is traced on its own direction, then averaged into one series, so the exact
+same plotting code as the single-attribute bounds_<attr>_*.pdf /
+logitlens_<attr>.pdf runs here (compose_<pair>_bounds_*.pdf /
+compose_<pair>_logitlens.pdf) under pair steering instead of solo steering.
 
     python mech/compose.py --pairs de,cot:present ru,humor:funny
 """
@@ -29,13 +38,16 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, ".")
-from attributes import parse_attrs  # noqa: E402
+from attributes import instruction, parse_attrs  # noqa: E402
 from directions import auc, collect, mean_diff  # noqa: E402
-from steering import CLAS, Compose  # noqa: E402
+from steering import CLAS, Compose, LAS  # noqa: E402
 from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
+from mech._pca import depth_layers  # noqa: E402
 from mech._probes import base_prompts  # noqa: E402
-from mech._style import C, SMALL, outpath, save, setup, standalone_legend  # noqa: E402
-from mech._trace import trace_joint  # noqa: E402
+from mech._style import C, SMALL, disp, outpath, save, setup, standalone_legend  # noqa: E402
+from mech._trace import _gen, _prompt, rec_fn, trace_joint, zero_probe  # noqa: E402
+from mech.bounds import best_alpha, capture_last, pca_emd, plot_delta, plot_raw  # noqa: E402
+from mech.logitlens import lens  # noqa: E402
 
 
 def gate(t, ph, L):
@@ -69,25 +81,6 @@ def coactivate(gA, gB):
     return [None if a is None or b is None else a * b for a, b in zip(gA, gB)]
 
 
-def plot_coactivation(jA, jB, jcA, jcB, L, stem):
-    if jcA is None:
-        print("  (no jointclas gates -- skipping coactivation plot)")
-        return
-    setup()
-    import matplotlib.pyplot as plt
-    for ph in ("prompt", "gen"):
-        coact_joint = coactivate(gate(jA, ph, L), gate(jB, ph, L))
-        coact_jointclas = coactivate(gate(jcA, ph, L), gate(jcB, ph, L))
-        fig, a = plt.subplots(figsize=SMALL)
-        a.plot(L, coact_joint, color=C[4], lw=2.2, label="Composed (untrained)")
-        a.plot(L, coact_jointclas, color=C[0], lw=2.2, label="Jointly trained")
-        a.axhline(0, color="k", lw=0.6)
-        a.set_xlabel("Layer"); a.set_ylabel("Gate coactivation (A × B)")
-        a.legend(loc="best")
-        save(fig, f"{stem}_coactivation_{ph}.pdf")
-    return {ph: {"joint": coactivate(gate(jA, ph, L), gate(jB, ph, L)),
-                "jointclas": coactivate(gate(jcA, ph, L), gate(jcB, ph, L))}
-           for ph in ("prompt", "gen")}
 
 
 def combined_magnitude(gA, gB, cos):
@@ -100,16 +93,25 @@ def combined_magnitude(gA, gB, cos):
             for a, b, c in zip(gA, gB, cos)]
 
 
-def plot_interference(jA, jB, jcA, jcB, ortho, L, stem):
+def plot_interference(jA, jB, jcA, jcB, ortho, L, stem, lA=None, lB=None):
     """Do the two gates coexist, or cancel each other out? Plots the actual
     combined injected vector's magnitude, ||delta_A+delta_B|| (exact, see
     combined_magnitude), against the naive no-interference bound |a_A|+|a_B|
-    -- separate (independently-trained gates simply composed) vs. joint
+    -- CAA (two independently-tuned constant alphas, simply composed), CLAS
+    separate (independently-trained gates simply composed), and Joint-CLAS
     (trained together), when available. By the triangle inequality the ratio
     is always in [0,1]: near 1 means the two barely interfere; well below 1
     means they're pulling against each other and losing effective steering
     strength -- this is the plot to check "do the gates learn to coexist
-    without canceling out"."""
+    without canceling out", and whether that's specifically a CLAS-vs-CAA
+    story or a joint-training-vs-everything-else one.
+    (An orthogonality-corrected version -- dividing by sqrt(a_A^2+a_B^2), the
+    perfectly-orthogonal-case magnitude, instead of |a_A|+|a_B| -- was tried
+    and reverted: since the measured directions already sit at mean|cos|~0.05,
+    that version is mathematically capped within ~5% of 1 regardless of
+    training, and collapsed every method to indistinguishable ~1.00 on all
+    3 models tested. This version's floor is geometry-driven too, but at
+    least resolves a real difference between methods.)"""
     setup()
     import matplotlib.pyplot as plt
 
@@ -123,16 +125,219 @@ def plot_interference(jA, jB, jcA, jcB, ortho, L, stem):
         r_sep = ratio(gate(jA, ph, L), gate(jB, ph, L))
         out[ph] = {"separate": r_sep}
         fig, a = plt.subplots(figsize=SMALL)
-        a.plot(L, r_sep, color=C[4], lw=2.2, label="Separate")
+        if lA is not None:
+            r_caa = ratio(gate(lA, ph, L), gate(lB, ph, L))
+            out[ph]["caa"] = r_caa
+            a.plot(L, r_caa, color=C[1], lw=2.2, label="CAA")
+        a.plot(L, r_sep, color=C[4], lw=2.2, label="CLAS (separate)")
         if jcA is not None:
             r_joint = ratio(gate(jcA, ph, L), gate(jcB, ph, L))
             out[ph]["joint"] = r_joint
-            a.plot(L, r_joint, color=C[0], lw=2.2, label="Joint")
+            a.plot(L, r_joint, color=C[0], lw=2.2, label="Joint-CLAS")
         a.axhline(1, color="k", lw=0.5, ls=":")
         a.set_ylim(0, 1.05); a.set_xlabel("Layer"); a.set_ylabel("Combined / naive-sum magnitude")
         a.legend(loc="best", fontsize=6.5, frameon=False)
         save(fig, f"{stem}_interference_{ph}.pdf")
     return out
+
+
+def raw_gate(model, tok, prompts, layers, subA, subB, mnt, bs, phase="gen"):
+    """Per-token, per-layer alpha for a pair, with _trace._summ's mean-over-
+    tokens collapse skipped -- straight from mech._trace._gen/_prompt, which
+    already produce exactly this (raw per-token tensors) right before
+    trace_joint reduces it to a scalar. phase="gen" (generated tokens) or
+    "prompt" (prompt tokens). -> (gA, gB), each {layer: 1D tensor}, token i
+    in gA[l] and gB[l] is the same token (both subs are hooked on the same
+    forward calls, same batch order)."""
+    fn = Compose([("A", subA), ("B", subB)])
+    if phase == "gen":
+        rA, rB = _gen(model, tok, prompts, layers, fn, [subA, subB], mnt, bs)
+    else:
+        rA, rB = _prompt(model, tok, prompts, layers, fn, [subA, subB], bs)
+    return {l: rA[l]["alpha"] for l in layers}, {l: rB[l]["alpha"] for l in layers}
+
+
+def per_layer_sign_agreement(gA, gB, layers):
+    """Per-layer fraction of tokens where the two gates agree in sign -- the
+    genuine per-layer trend sign_agreement() throws away (that one pools
+    every layer into a single fraction). Needs raw per-token values
+    (raw_gate), not the per-layer mean trace_joint/_summ already reduces
+    everything else here to. -> list over layers, None where there's no
+    data for that layer."""
+    out = []
+    for l in layers:
+        a, b = gA[l], gB[l]
+        out.append(None if a.numel() == 0 else float(((a * b) >= 0).float().mean()))
+    return out
+
+
+def per_token_interference(gA, gB, ortho, layers):
+    """Per-token interference ratio -- combined_magnitude's law-of-cosines
+    trick applied to each token's OWN pair of gate values instead of the
+    per-layer mean, then averaged over layers per token. Unlike
+    plot_interference's ratio (mean gate per layer, collapsed across tokens
+    *before* combining -- a "mean of means" that a token-level split could
+    fail to represent), this keeps the token-to-token spread: a pair that
+    cancels badly for a minority of tokens but fine on average looks
+    identical to "no interference" under the old metric but shows up here as
+    a long low tail. -> 1D array, one ratio per token (averaged over layers)."""
+    per_layer = []
+    for c, l in zip(ortho, layers):
+        a, b = gA[l], gB[l]
+        if a.numel() == 0 or b.numel() == 0:
+            continue
+        comb = (a * a + b * b + 2 * a * b * c).sqrt()
+        naive = a.abs() + b.abs()
+        per_layer.append(torch.where(naive > 1e-6, comb / naive, torch.ones_like(naive)))
+    if not per_layer:
+        return torch.zeros(0)
+    return torch.stack(per_layer, 0).mean(0)
+
+
+def plot_interference_violin(model, tok, pairs, run_dir, limit, mnt, bs, out_dir):
+    """The per-token companion to plot_interference/compose_interference_bar
+    (both mean-of-means over the same per-layer gate averages) -- one violin
+    plot per pair, CAA vs. CLAS-separate vs. Joint-CLAS (when present), each
+    violin the full per-token interference-ratio distribution (mean over
+    layers, generated tokens only -- matches compose_table's own "gen only
+    for the table numbers" convention)."""
+    setup()
+    import matplotlib.pyplot as plt
+    L = list(range(n_layers(model)))
+
+    def clas(slug, blob=None):
+        D = load_pt(f"{run_dir}/directions/directions_{slug}.pt")["directions"]
+        m = CLAS(D.to(model.device), L).to(model.device)
+        m.load_state_dict((blob or load_pt(f"{run_dir}/sensing/sensing_{slug}.pt"))["state_dict"])
+        return m
+
+    for spec in pairs:
+        A, B = parse_attrs(spec)
+        dA = load_pt(f"{run_dir}/directions/directions_{A.slug}.pt")["directions"].to(model.device)
+        dB = load_pt(f"{run_dir}/directions/directions_{B.slug}.pt")["directions"].to(model.device)
+        ortho = [float(F.cosine_similarity(dA[l].float().cpu(), dB[l].float().cpu(), dim=0)) for l in L]
+        alphaA, alphaB = best_alpha(run_dir, A.slug), best_alpha(run_dir, B.slug)
+        lasA, lasB = LAS(dA, alphaA), LAS(dB, alphaB)
+        cA, cB = clas(A.slug), clas(B.slug)
+        prompts = base_prompts([A, B], limit)
+
+        series = [("CAA", lasA, lasB), ("CLAS\n(separate)", cA, cB)]
+        jc = f"{run_dir}/compose/{B.slug}/sensing/joint_{A.slug}.pt"
+        try:
+            blob = load_pt(jc)
+            jcA, jcB = clas(A.slug, blob[A.key]), clas(B.slug, blob[B.key])
+            series.append(("Joint-CLAS", jcA, jcB))
+        except (FileNotFoundError, SystemExit, KeyError):
+            print(f"  (no jointclas gates at {jc} -- violin skips Joint-CLAS for {spec})")
+
+        dists = []
+        for _, subA, subB in series:
+            gA, gB = raw_gate(model, tok, prompts, L, subA, subB, mnt, bs)
+            dists.append(per_token_interference(gA, gB, ortho, L).numpy())
+
+        fig, ax = plt.subplots(figsize=SMALL)
+        vp = ax.violinplot(dists, showmeans=True, showextrema=False)
+        for i, body in enumerate(vp["bodies"]):
+            body.set_facecolor([C[1], C[4], C[0]][i % 3]); body.set_alpha(0.7)
+        ax.set_xticks(range(1, len(series) + 1)); ax.set_xticklabels([s[0] for s in series], fontsize=7.5)
+        ax.axhline(1, color="k", lw=0.5, ls=":")
+        ax.set_ylim(0, 1.15); ax.set_ylabel("Per-token combined / naive-sum magnitude")
+        save(fig, f"{out_dir}/interference_violin_{A.slug}+{B.slug}.pdf")
+        print(f"  {spec}: " + ", ".join(f"{name.strip()} median={float(torch.tensor(d).median()):.3f}"
+                                        for (name, _, _), d in zip(series, dists)))
+
+
+def h_shift_stats(hb, ha, hbb, hc, L):
+    """Per layer: does the *actually observed* combined activation shift
+    equal the sum of what each attribute's steering does alone -- the literal
+    test of linear superposition in the network's own processing, not in the
+    injected vectors (plot_interference never touches h at all). shift_X =
+    h_X[l] - h_baseline[l], full d-dim, per example; naive = shift_A_alone +
+    shift_B_alone (what you'd get if the two attributes' effects on the
+    residual stream simply added, with no cross-talk). This is where real
+    interference actually happens: sensing_joint.py's own docstring is about
+    exactly this -- a later layer's gate reads a residual already shifted by
+    the OTHER attribute's earlier-layer delta, something no injected-vector
+    geometry can see, only the real captured activations can.
+    -> (ratio, cos), each a list over L: ratio = ||shift_composed|| /
+    ||naive|| (magnitude -- near 1 good, well below 1 cancelling, mirrors
+    plot_interference's reading); cos = cosine(shift_composed, naive)
+    (direction -- does the real effect still point where linear superposition
+    would predict, independent of magnitude). Both mean-pooled over examples."""
+    ratio, cos = [], []
+    for l in L:
+        shift_a = torch.as_tensor(ha[l] - hb[l])
+        shift_b = torch.as_tensor(hbb[l] - hb[l])
+        shift_c = torch.as_tensor(hc[l] - hb[l])
+        naive = shift_a + shift_b
+        num, den = shift_c.norm(dim=-1), naive.norm(dim=-1)
+        ratio.append(float(torch.where(den > 1e-6, num / den, torch.ones_like(den)).mean()))
+        cos.append(float(F.cosine_similarity(shift_c, naive, dim=-1).mean()))
+    return ratio, cos
+
+
+def plot_h_interference(model, tok, pairs, run_dir, limit, mnt, bs, out_dir):
+    """The activation-space companion to plot_interference: same "do the two
+    attributes coexist or cancel" question, but measured on the network's own
+    real captured activations (h_shift_stats) instead of on the abstract
+    injected delta vectors. CAA vs. CLAS-separate vs. Joint-CLAS, each
+    against its own matching single-attribute-alone reference (LAS-alone for
+    CAA, CLAS-alone for both CLAS variants -- same convention as
+    plot_interference's gate reference)."""
+    setup()
+    import matplotlib.pyplot as plt
+    L = list(range(n_layers(model)))
+
+    def clas(slug, blob=None):
+        D = load_pt(f"{run_dir}/directions/directions_{slug}.pt")["directions"]
+        m = CLAS(D.to(model.device), L).to(model.device)
+        m.load_state_dict((blob or load_pt(f"{run_dir}/sensing/sensing_{slug}.pt"))["state_dict"])
+        return m
+
+    for spec in pairs:
+        A, B = parse_attrs(spec)
+        dA = load_pt(f"{run_dir}/directions/directions_{A.slug}.pt")["directions"].to(model.device)
+        dB = load_pt(f"{run_dir}/directions/directions_{B.slug}.pt")["directions"].to(model.device)
+        alphaA, alphaB = best_alpha(run_dir, A.slug), best_alpha(run_dir, B.slug)
+        lasA, lasB = LAS(dA, alphaA), LAS(dB, alphaB)
+        cA, cB = clas(A.slug), clas(B.slug)
+        prompts = base_prompts([A, B], limit)
+
+        hb = capture_last(model, tok, prompts, L, None, mnt, bs)
+        ha_las = capture_last(model, tok, prompts, L, rec_fn(lasA), mnt, bs)
+        hbb_las = capture_last(model, tok, prompts, L, rec_fn(lasB), mnt, bs)
+        ha_clas = capture_last(model, tok, prompts, L, rec_fn(cA), mnt, bs)
+        hbb_clas = capture_last(model, tok, prompts, L, rec_fn(cB), mnt, bs)
+
+        series = [("CAA", Compose([(A.key, lasA), (B.key, lasB)]), ha_las, hbb_las),
+                 ("CLAS (separate)", Compose([(A.key, cA), (B.key, cB)]), ha_clas, hbb_clas)]
+        jc = f"{run_dir}/compose/{B.slug}/sensing/joint_{A.slug}.pt"
+        try:
+            blob = load_pt(jc)
+            jcA, jcB = clas(A.slug, blob[A.key]), clas(B.slug, blob[B.key])
+            series.append(("Joint-CLAS", Compose([(A.key, jcA), (B.key, jcB)]), ha_clas, hbb_clas))
+        except (FileNotFoundError, SystemExit, KeyError):
+            print(f"  (no jointclas gates at {jc} -- h-interference plot skips Joint-CLAS for {spec})")
+
+        dump = {}
+        fig, axes = plt.subplots(1, 2, figsize=(2 * SMALL[0], SMALL[1]))
+        for (name, fn, ha, hbb), col in zip(series, (C[1], C[4], C[0])):
+            hc = capture_last(model, tok, prompts, L, fn, mnt, bs)
+            ratio, cos = h_shift_stats(hb, ha, hbb, hc, L)
+            dump[name] = {"ratio": ratio, "cos": cos}
+            axes[0].plot(L, ratio, color=col, lw=2.2, label=name)
+            axes[1].plot(L, cos, color=col, lw=2.2, label=name)
+        axes[0].axhline(1, color="k", lw=0.5, ls=":")
+        axes[0].set_xlabel("Layer"); axes[0].set_ylabel("||shift$_{composed}$|| / ||shift$_A$+shift$_B$||")
+        axes[1].axhline(1, color="k", lw=0.5, ls=":")
+        axes[1].set_xlabel("Layer"); axes[1].set_ylabel("cos(shift$_{composed}$, shift$_A$+shift$_B$)")
+        axes[0].legend(loc="best", fontsize=6.5, frameon=False)
+        save(fig, f"{out_dir}/h_interference_{A.slug}+{B.slug}.pdf")
+        with open(f"{out_dir}/h_interference_{A.slug}+{B.slug}.json", "w") as f:
+            json.dump(dump, f, indent=1)
+        print(f"  {spec}: " + ", ".join(
+            f"{name} mean_ratio={sum(d['ratio']) / len(d['ratio']):.3f} mean_cos={sum(d['cos']) / len(d['cos']):.3f}"
+            for name, d in dump.items()))
 
 
 def plot_gate_scatter(jA, jB, jcA, jcB, L, stem):
@@ -167,26 +372,62 @@ def sign_agreement(gA, gB):
     return sum(1 for a, b in pairs if a * b >= 0) / len(pairs)
 
 
-def plot_sign_agreement(jA, jB, jcA, jcB, L, stem):
-    """Bar chart: fraction of layers where the two gates don't oppose each
-    other, separate vs. joint (when available) -- a blunter (sign-only,
-    magnitude-blind) but very legible companion to the interference ratio."""
+def plot_gate_behavior(model, tok, prompts, mnt, bs, jA, jB, jcA, jcB, cA, cB, kA, kB, L, stem):
+    """One pdf per phase, two panels stacked vertically (sharing one x-axis,
+    "Layer" only on the bottom one), sized as one regular figure (not
+    doubled): sign agreement on top (per-layer fraction of tokens where the
+    two gates agree in sign -- needs a fresh raw per-token trace,
+    per_layer_sign_agreement, since sign_agreement() pools every layer into
+    one number) and coactivation on the bottom (A's gate x B's gate, from
+    the already-traced per-layer means -- no re-tracing needed), separate
+    vs. joint. Two panels rather than one shared axis: sign agreement is a
+    bounded [0,1] fraction, coactivation an unbounded magnitude -- still
+    different scales, so overlaying them would make one unreadable. One
+    legend only (on the coactivation panel).
+    jA/jB/jcA/jcB are trace_joint's already-summarized *trace results*
+    (reused for coactivation, no re-tracing needed); cA/cB/kA/kB are the
+    underlying CLAS *module objects* (separate/joint resp.), needed for the
+    fresh raw_gate calls the per-layer sign-agreement line requires.
+    -> (coactivation, sign_agreement) -- sign_agreement here is still the
+    single pooled-over-layers number (for run_pair's JSON dump / compose_
+    table's cross-pair aggregation), the per-layer line is additional."""
     setup()
     import matplotlib.pyplot as plt
-    out = {}
+    coact_out, sign_out = {}, {}
     for ph in ("prompt", "gen"):
         sep = sign_agreement(gate(jA, ph, L), gate(jB, ph, L))
-        out[ph] = {"separate": sep}
-        bars, vals, cols = ["Separate"], [sep], [C[4]]
+        sign_out[ph] = {"separate": sep}
+        coact_sep = coactivate(gate(jA, ph, L), gate(jB, ph, L))
+        coact_out[ph] = {"joint": coact_sep}
         if jcA is not None:
             joint = sign_agreement(gate(jcA, ph, L), gate(jcB, ph, L))
-            out[ph]["joint"] = joint
-            bars.append("Joint"); vals.append(joint); cols.append(C[0])
-        fig, a = plt.subplots(figsize=SMALL)
-        a.bar(bars, vals, color=cols, width=0.55)
-        a.set_ylim(0, 1.05); a.set_ylabel("Sign agreement rate")
-        save(fig, f"{stem}_gate_signagree_{ph}.pdf")
-    return out
+            sign_out[ph]["joint"] = joint
+            coact_out[ph]["jointclas"] = coactivate(gate(jcA, ph, L), gate(jcB, ph, L))
+
+        gA_sep, gB_sep = raw_gate(model, tok, prompts, L, cA, cB, mnt, bs, phase=ph)
+        sign_line_sep = per_layer_sign_agreement(gA_sep, gB_sep, L)
+        sign_line_joint = None
+        if jcA is not None:
+            gA_j, gB_j = raw_gate(model, tok, prompts, L, kA, kB, mnt, bs, phase=ph)
+            sign_line_joint = per_layer_sign_agreement(gA_j, gB_j, L)
+
+        fig, (top, bot) = plt.subplots(2, 1, figsize=SMALL, sharex=True)
+        top.plot(L, sign_line_sep, color=C[4], lw=2.2, label="Separate")
+        if sign_line_joint is not None:
+            top.plot(L, sign_line_joint, color=C[0], lw=2.2, label="Joint")
+        top.set_ylim(0, 1.05); top.set_yticks([0, 0.5, 1]); top.set_ylabel("Sign agree.")
+        top.tick_params(labelbottom=False)
+
+        bot.plot(L, coact_sep, color=C[4], lw=2.2, label="Separate")
+        if jcA is not None:
+            bot.plot(L, coact_out[ph]["jointclas"], color=C[0], lw=2.2, label="Joint")
+        bot.axhline(0, color="k", lw=0.6)
+        bot.yaxis.set_major_locator(plt.MaxNLocator(3))
+        bot.set_xlabel("Layer"); bot.set_ylabel("Gate coact.")
+        bot.legend(loc="best", fontsize=7.5, frameon=False)
+        fig.tight_layout()
+        save(fig, f"{stem}_gate_behavior_{ph}.pdf")
+    return coact_out, sign_out
 
 
 def orthogonalize(h, d):
@@ -383,8 +624,130 @@ def subspace_geometry(model, tok, A, B, dA, layers, n_probe, bs, out, ortho=None
                    "mean_margin_drop": mean_mdrop, "depths": depths}, f, indent=1)
 
 
-def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=900, subspace_out=None):
+def _avg_pair_trace(tA, tB, L):
+    """Two per-attribute trace()-style dicts ({"prompt"/"gen": {layer: stats|None}})
+    -> one merged dict of the same shape, each stat averaged over A and B. This is
+    what lets bounds.py's plot_raw/plot_delta (built for one attribute's own
+    projection/norm series) run unmodified on a composed pair: proj/norm/alpha are
+    each attribute's own reading under the *same* composed intervention, so their
+    mean is "how far the pair's steering pushes, in the units either attribute's
+    own direction would report it in", averaged rather than picking one arbitrarily."""
+    out = {}
+    for ph in ("prompt", "gen"):
+        row = {}
+        for l in L:
+            a, b = tA[ph][l], tB[ph][l]
+            row[l] = None if a is None or b is None else {k: (a[k] + b[k]) / 2 for k in a}
+        out[ph] = row
+    return out
+
+
+def bounds_pair(model, tok, A, B, run_dir, limit, mnt, bs, out_proj, out_norm, out_delta,
+                do_pca=False, out_pca=None, out_emd=None):
+    """Composed analogue of bounds.py's run_attr: baseline / instructed (prompted
+    with *both* attributes' instructions) / CAA-composed (two independently-tuned
+    constant alphas, summed via Compose) / CLAS-composed (the two trained CLAS
+    gates, summed via Compose -- the same construction run_pair's jA/jB already
+    use) -- each condition traced once per attribute in the pair (its own
+    direction), then averaged (_avg_pair_trace) into the single-series shape
+    plot_raw/plot_delta expect, so the exact same plotting code as the
+    single-attribute bounds_<attr>_proj_gen.pdf runs here, just under pair
+    steering instead of solo steering."""
     L = list(range(n_layers(model)))
+    dA = load_pt(f"{run_dir}/directions/directions_{A.slug}.pt")["directions"].to(model.device)
+    dB = load_pt(f"{run_dir}/directions/directions_{B.slug}.pt")["directions"].to(model.device)
+    cA, cB = CLAS(dA, L).to(model.device), CLAS(dB, L).to(model.device)
+    cA.load_state_dict(load_pt(f"{run_dir}/sensing/sensing_{A.slug}.pt")["state_dict"])
+    cB.load_state_dict(load_pt(f"{run_dir}/sensing/sensing_{B.slug}.pt")["state_dict"])
+    alphaA, alphaB = best_alpha(run_dir, A.slug), best_alpha(run_dir, B.slug)
+    lasA, lasB = LAS(dA, alphaA), LAS(dB, alphaB)
+
+    base_p = base_prompts([A, B], limit)
+    instr_p = [f"{p}\n\n{instruction([A, B])}" for p in base_p]
+    zpA, zpB = zero_probe(dA, model.device), zero_probe(dB, model.device)
+
+    T = {}
+    for cond, subs, prompts in (
+        ("baseline", (zpA, zpB), base_p),
+        ("instructed", (zpA, zpB), instr_p),
+        ("LAS", (lasA, lasB), base_p),
+        ("CLAS", (cA, cB), base_p),
+    ):
+        fn = Compose([(A.key, subs[0]), (B.key, subs[1])])
+        tA, tB = trace_joint(model, tok, prompts, L, fn, subs, mnt, bs)
+        T[cond] = _avg_pair_trace(tA, tB, L)
+
+    plot_raw(None, T, L, "proj", "Projection onto direction", out_proj)
+    plot_raw(None, T, L, "norm", "Residual norm", out_norm)
+    plot_delta(None, T, L, out_delta)
+
+    if do_pca:
+        pca_emd(model, tok, None, Compose([(A.key, lasA), (B.key, lasB)]),
+               Compose([(A.key, cA), (B.key, cB)]), base_p, instr_p, mnt, bs, L,
+               depth_layers(len(L)), out_pca, out_emd)
+
+
+def logitlens_pair(model, tok, A, B, run_dir, limit, bs, out):
+    """Composed analogue of logitlens.py's run_attr: KL(cond||prompted) with
+    "prompted" now the both-attributes instruction, CAA/CLAS both Compose(A, B)
+    of the two single-attribute modules (constant alpha / trained gate resp.)."""
+    L = list(range(n_layers(model)))
+    dA = load_pt(f"{run_dir}/directions/directions_{A.slug}.pt")["directions"].to(model.device)
+    dB = load_pt(f"{run_dir}/directions/directions_{B.slug}.pt")["directions"].to(model.device)
+    cA, cB = CLAS(dA, L).to(model.device), CLAS(dB, L).to(model.device)
+    cA.load_state_dict(load_pt(f"{run_dir}/sensing/sensing_{A.slug}.pt")["state_dict"])
+    cB.load_state_dict(load_pt(f"{run_dir}/sensing/sensing_{B.slug}.pt")["state_dict"])
+    alphaA, alphaB = best_alpha(run_dir, A.slug), best_alpha(run_dir, B.slug)
+    lasA, lasB = LAS(dA, alphaA), LAS(dB, alphaB)
+
+    base_p = base_prompts([A, B], limit)
+    instr_p = [f"{p}\n\n{instruction([A, B])}" for p in base_p]
+
+    LP = {
+        "baseline": lens(model, collect(model, tok, base_p, L, bs), L),
+        "prompted": lens(model, collect(model, tok, instr_p, L, bs), L),
+        "LAS": lens(model, collect(model, tok, base_p, L, bs,
+                                   fn=Compose([(A.key, lasA), (B.key, lasB)])), L),
+        "CLAS": lens(model, collect(model, tok, base_p, L, bs,
+                                    fn=Compose([(A.key, cA), (B.key, cB)])), L),
+    }
+    ent = {k: (-(v.exp() * v).sum(-1)).mean(0) for k, v in LP.items()}
+    kl_b = {k: (LP[k].exp() * (LP[k] - LP["baseline"])).sum(-1).mean(0) for k in ("LAS", "CLAS", "prompted")}
+    kl_p = {k: (LP[k].exp() * (LP[k] - LP["prompted"])).sum(-1).mean(0) for k in ("baseline", "LAS", "CLAS")}
+    print(f"  {A.key}+{B.key}: last-layer entropy base={ent['baseline'][-1]:.2f} LAS={ent['LAS'][-1]:.2f} "
+          f"CLAS={ent['CLAS'][-1]:.2f}   KL(LAS||prompted)_last={kl_p['LAS'][-1]:.2f} "
+          f"vs KL(base||prompted)={kl_p['baseline'][-1]:.2f}")
+
+    setup()
+    import matplotlib.pyplot as plt
+    st = {"baseline": (C[4], "--"), "LAS": (C[1], "-"), "CLAS": (C[0], "-")}
+    lbl = {"baseline": "Baseline", "LAS": disp("LAS"), "CLAS": "CLAS"}
+    fig, ax = plt.subplots(figsize=SMALL)
+    for k, v in kl_p.items():
+        ax.plot(L, v.cpu(), color=st[k][0], ls=st[k][1], lw=2.4, label=lbl.get(k, k))
+    ax.set_xlabel("Layer"); ax.set_ylabel("KL from prompted (nats)")
+    save(fig, out)
+    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+        json.dump({"entropy": {k: v.cpu().tolist() for k, v in ent.items()},
+                   "kl_baseline": {k: v.cpu().tolist() for k, v in kl_b.items()},
+                   "kl_prompted": {k: v.cpu().tolist() for k, v in kl_p.items()}}, f, indent=1)
+
+
+def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=900, subspace_out=None,
+            do_pca=True):
+    L = list(range(n_layers(model)))
+    stem = out.rsplit(".", 1)[0]
+
+    # Composed analogue of bounds.py/logitlens.py: baseline / both-attributes-
+    # instructed / CAA-composed / CLAS-composed, read off each attribute's own
+    # direction then averaged (bounds_pair), plus KL-from-prompted (logitlens_pair)
+    # -- same plots/table shape as the single-attribute versions, run here under
+    # pair steering. Independent of the gate-composition analysis below (jA/jB
+    # etc.), so it runs first and on its own model/tokenizer state.
+    bounds_pair(model, tok, A, B, run_dir, limit, mnt, bs,
+               f"{stem}_bounds_proj.pdf", f"{stem}_bounds_norm.pdf", f"{stem}_bounds_delta.pdf",
+               do_pca=do_pca, out_pca=f"{stem}_bounds_pca.pdf", out_emd=f"{stem}_bounds_emd.pdf")
+    logitlens_pair(model, tok, A, B, run_dir, limit, bs, f"{stem}_logitlens.pdf")
 
     def clas(slug, blob=None):
         D = load_pt(f"{run_dir}/directions/directions_{slug}.pt")["directions"]
@@ -402,9 +765,16 @@ def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=900, subspa
     prompts = base_prompts([A, B], limit)
     jA, jB = trace_joint(model, tok, prompts, L, Compose([(A.key, cA), (B.key, cB)]), [cA, cB], mnt, bs)
 
+    # CAA: two independently-tuned constant alphas, simply composed (the same
+    # construction bounds_pair's "LAS" condition uses) -- the third point of
+    # comparison for plot_interference, alongside CLAS-separate and Joint-CLAS.
+    alphaA, alphaB = best_alpha(run_dir, A.slug), best_alpha(run_dir, B.slug)
+    lasA, lasB = LAS(dA.to(model.device), alphaA), LAS(dB.to(model.device), alphaB)
+    lA, lB = trace_joint(model, tok, prompts, L, Compose([(A.key, lasA), (B.key, lasB)]), [lasA, lasB], mnt, bs)
+
     # jointly-trained gates for this exact (language, behaviour) pairing, if present
     jc = f"{run_dir}/compose/{B.slug}/sensing/joint_{A.slug}.pt"
-    jcA = jcB = None
+    jcA = jcB = kA = kB = None
     try:
         blob = load_pt(jc)
         kA, kB = clas(A.slug, blob[A.key]), clas(B.slug, blob[B.key])
@@ -416,7 +786,6 @@ def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=900, subspa
 
     setup()
     import matplotlib.pyplot as plt
-    stem = out.rsplit(".", 1)[0]
 
     fig, a = plt.subplots(figsize=SMALL)
     a.plot(L, ortho, color=C[3], lw=2.4); a.axhline(0, color="k", lw=0.6)
@@ -471,29 +840,23 @@ def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=900, subspa
             a.legend(loc="best", fontsize=6.5, frameon=False)
             save(fig, f"{stem}_gate_joint_spread_{ph}.pdf")
 
-            # log2(|joint| / |separate|) per layer -- where does joint training
+            # |joint| / |separate| per layer -- where does joint training
             # amplify or dampen a gate relative to just composing the
-            # independently-trained ones. A plain ratio of two independently
-            # noisy per-layer values swings wildly (this data: 0.01x-25x) and
-            # a couple of spikes dominate a linear axis; the log ratio makes a
-            # 25x rise and a 0.04x drop equally visible (symmetric around the
-            # 0 reference line = "no change") instead of one drowning out the
-            # rest -- the standard fix for a ratio-of-point-estimates plot.
+            # independently-trained ones.
             fig, a = plt.subplots(figsize=SMALL)
             for gA_t, gJ_t, col, name in ((jA, jcA, C[0], "A"), (jB, jcB, C[1], "B")):
                 sep, joi = gate_abs(gA_t, ph, L), gate_abs(gJ_t, ph, L)
-                ratio = [None if s is None or j is None else math.log2((j + 1e-6) / (s + 1e-6))
+                ratio = [None if s is None or j is None else (j + 1e-6) / (s + 1e-6)
                         for s, j in zip(sep, joi)]
                 a.plot(L, ratio, color=col, lw=2.2, label=name)
-            a.axhline(0, color="k", lw=0.6, ls=":")
-            a.set_xlabel("Layer"); a.set_ylabel("log2(|Joint| / |Separate|)")
+            a.axhline(1, color="k", lw=0.6, ls=":")
+            a.set_xlabel("Layer"); a.set_ylabel("|Joint| / |Separate|")
             a.legend(loc="best", fontsize=6.5, frameon=False)
             save(fig, f"{stem}_gate_ratio_{ph}.pdf")
 
-    coact = plot_coactivation(jA, jB, jcA, jcB, L, stem)
-    interference = plot_interference(jA, jB, jcA, jcB, ortho, L, stem)
+    coact, sign_agree = plot_gate_behavior(model, tok, prompts, mnt, bs, jA, jB, jcA, jcB, cA, cB, kA, kB, L, stem)
+    interference = plot_interference(jA, jB, jcA, jcB, ortho, L, stem, lA=lA, lB=lB)
     plot_gate_scatter(jA, jB, jcA, jcB, L, stem)
-    sign_agree = plot_sign_agreement(jA, jB, jcA, jcB, L, stem)
 
     js = {"ortho": ortho, "gate": {}, "interference": interference, "sign_agreement": sign_agree}
     for ph in ("prompt", "gen"):
@@ -528,18 +891,43 @@ def main():
                    help="probe prompts per class for subspace_geometry's second-orthogonal-probe "
                         "AUC (held-out train/test split, so this is per class before the 50/50 "
                         "split -- matches the n_probe used elsewhere for fitting steering directions)")
+    p.add_argument("--no_pca", action="store_true",
+                   help="skip bounds_pair's PCA/EMD capture (4 extra generate() passes per pair)")
+    p.add_argument("--no_subspace", action="store_true",
+                   help="skip subspace_geometry (900-probe-per-class second-orthogonal-probe AUC) "
+                        "-- the most expensive single piece of run_pair, useful to drop when "
+                        "sweeping many pairs and only the bounds/logitlens/interference numbers "
+                        "are needed")
+    p.add_argument("--violin", action="store_true",
+                   help="skip run_pair entirely and just make the per-token interference-ratio "
+                        "violin plot (plot_interference_violin) for --pairs -- the finer-grained, "
+                        "distribution-preserving companion to plot_interference's per-layer mean")
+    p.add_argument("--h_interference", action="store_true",
+                   help="skip run_pair entirely and just make the activation-space interference "
+                        "plot (plot_h_interference) for --pairs -- does the actually observed "
+                        "combined activation shift equal the sum of each attribute's own shift "
+                        "(real captured h, not the injected delta vectors plot_interference uses)")
     a = p.parse_args()
     a.run_dir = a.run_dir or run_dir_for(a.model)
 
     set_seed(0)
     model, tok = load_model(a.model)
+    if a.violin:
+        plot_interference_violin(model, tok, a.pairs, a.run_dir, a.limit, a.max_new_tokens,
+                                 a.batch_size, f"{a.run_dir}/mech/compose")
+        return
+    if a.h_interference:
+        plot_h_interference(model, tok, a.pairs, a.run_dir, a.limit, a.max_new_tokens,
+                            a.batch_size, f"{a.run_dir}/mech/compose")
+        return
     for spec in a.pairs:
         try:
             A, B = parse_attrs(spec)
             run_pair(model, tok, A, B, a.run_dir, a.limit, a.max_new_tokens, a.batch_size,
                      outpath(a.run_dir, "compose", f"compose_{A.slug}+{B.slug}"),
-                     n_probe=a.n_probe,
-                     subspace_out=outpath(a.run_dir, "compose", f"compose_subspace_{A.slug}+{B.slug}"))
+                     n_probe=a.n_probe, do_pca=not a.no_pca,
+                     subspace_out=None if a.no_subspace else
+                     outpath(a.run_dir, "compose", f"compose_subspace_{A.slug}+{B.slug}"))
         except (FileNotFoundError, SystemExit, KeyError) as e:
             print(f"skip {spec}: {e}")
 
