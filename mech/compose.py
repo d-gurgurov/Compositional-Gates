@@ -34,6 +34,7 @@ import json
 import math
 import sys
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
@@ -42,7 +43,7 @@ from attributes import instruction, parse_attrs  # noqa: E402
 from directions import auc, collect, mean_diff  # noqa: E402
 from steering import CLAS, Compose, LAS  # noqa: E402
 from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
-from mech._pca import depth_layers  # noqa: E402
+from mech._pca import depth_layers, fit_project  # noqa: E402
 from mech._probes import base_prompts  # noqa: E402
 from mech._style import C, SMALL, disp, outpath, save, setup, standalone_legend  # noqa: E402
 from mech._trace import _gen, _prompt, rec_fn, trace_joint, zero_probe  # noqa: E402
@@ -733,6 +734,99 @@ def logitlens_pair(model, tok, A, B, run_dir, limit, bs, out):
                    "kl_prompted": {k: v.cpu().tolist() for k, v in kl_p.items()}}, f, indent=1)
 
 
+def joint_pair_augment(model, tok, A, B, run_dir, limit, mnt, bs, stem):
+    """Adds a *genuine* "joint" condition -- the actual jointly-trained gate
+    (sensing_joint.py's checkpoint for this exact pair), not the
+    separately-trained gates "CLAS" means everywhere else in bounds_pair/
+    logitlens_pair/pca_emd -- to this pair's already-saved
+    compose_<pair>_bounds_proj/_bounds_norm/_logitlens/_bounds_emd.json, for
+    the paper's characterization table's Comp. row (which wants Baseline /
+    CAA-composed / real Joint-CLAS, not CLAS-separate). Skips (prints a note,
+    doesn't raise) if this pair has no joint-trained checkpoint on disk --
+    not every pair necessarily has one.
+
+    Only computes what the new condition needs, reusing everything already
+    saved rather than re-tracing baseline/instructed/LAS/CLAS-separate:
+      - proj/norm: one more trace_joint call, merged into the existing JSON.
+      - KL: two lens() passes (joint + the "prompted"/instructed anchor,
+        which isn't cached anywhere as raw log-probs so must be redone).
+      - EMD: a fresh 2-condition (instructed, joint) PCA fit per layer --
+        deliberately *not* refit over all 5 conditions together (which would
+        also shift the already-saved baseline/LAS/CLAS EMD numbers and
+        require redoing their own expensive capture_last() passes too); EMD
+        is always read as "this condition vs. instructed" regardless of
+        what else shares the basis, so a self-contained 2-condition fit
+        answers the same question without that cost."""
+    from scipy.stats import wasserstein_distance
+
+    L = list(range(n_layers(model)))
+    jc = f"{run_dir}/compose/{B.slug}/sensing/joint_{A.slug}.pt"
+    try:
+        blob = load_pt(jc)
+    except FileNotFoundError:
+        print(f"  (no jointclas gates at {jc}, skipping joint augment)")
+        return
+
+    def clas(slug, w):
+        D = load_pt(f"{run_dir}/directions/directions_{slug}.pt")["directions"]
+        m = CLAS(D.to(model.device), L).to(model.device)
+        m.load_state_dict(w["state_dict"])
+        return m
+
+    kA, kB = clas(A.slug, blob[A.key]), clas(B.slug, blob[B.key])
+    fn_joint = Compose([(A.key, kA), (B.key, kB)])
+    base_p = base_prompts([A, B], limit)
+    instr_p = [f"{p}\n\n{instruction([A, B])}" for p in base_p]
+
+    def _merge(path, update):
+        try:
+            d = json.load(open(path))
+        except FileNotFoundError:
+            print(f"  (no {path}, skipping)")
+            return
+        update(d)
+        json.dump(d, open(path, "w"), indent=1)
+
+    # --- proj / norm
+    tA, tB = trace_joint(model, tok, base_p, L, fn_joint, [kA, kB], mnt, bs)
+    T_joint = _avg_pair_trace(tA, tB, L)
+    row = {ph: [T_joint[ph][l] for l in L] for ph in ("prompt", "gen")}
+    _merge(f"{stem}_bounds_proj.json", lambda d: d.__setitem__("joint", row))
+    _merge(f"{stem}_bounds_norm.json", lambda d: d.__setitem__("joint", row))
+
+    # --- KL vs. prompted/instructed
+    LP_prompted = lens(model, collect(model, tok, instr_p, L, bs), L)
+    LP_joint = lens(model, collect(model, tok, base_p, L, bs, fn=fn_joint), L)
+    ent_joint = (-(LP_joint.exp() * LP_joint).sum(-1)).mean(0)
+    kl_p_joint = (LP_joint.exp() * (LP_joint - LP_prompted)).sum(-1).mean(0)
+
+    def _add_kl(d):
+        d["entropy"]["joint"] = ent_joint.cpu().tolist()
+        d["kl_prompted"]["joint"] = kl_p_joint.cpu().tolist()
+
+    _merge(f"{stem}_logitlens.json", _add_kl)
+
+    # --- EMD vs. instructed (self-contained 2-condition basis, see docstring)
+    conds = {
+        "instructed": capture_last(model, tok, instr_p, L, None, mnt, bs),
+        "joint": capture_last(model, tok, base_p, L, fn_joint, mnt, bs),
+    }
+    per_layer = {}
+    for l in L:
+        proj, _evr = fit_project({k: v[l] for k, v in conds.items()})
+        per_layer[str(l)] = {f"pc{i + 1}": float(wasserstein_distance(proj["instructed"][:, i], proj["joint"][:, i]))
+                             for i in range(2)}
+
+    def _add_emd(d):
+        for l_str, vals in per_layer.items():
+            d["emd_vs_instructed_per_layer"][l_str]["joint"] = vals
+        d["emd_vs_instructed_mean"]["joint"] = {
+            pc: float(np.mean([per_layer[str(l)][pc] for l in L])) for pc in ("pc1", "pc2")}
+
+    _merge(f"{stem}_bounds_emd.json", _add_emd)
+    print(f"  {A.key}+{B.key}: joint condition merged")
+
+
 def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=900, subspace_out=None,
             do_pca=True):
     L = list(range(n_layers(model)))
@@ -907,6 +1001,11 @@ def main():
                         "plot (plot_h_interference) for --pairs -- does the actually observed "
                         "combined activation shift equal the sum of each attribute's own shift "
                         "(real captured h, not the injected delta vectors plot_interference uses)")
+    p.add_argument("--joint_augment", action="store_true",
+                   help="skip run_pair entirely and just add a real Joint-CLAS condition "
+                        "(joint_pair_augment) to each pair's already-saved bounds/logitlens/EMD "
+                        "JSONs for --pairs -- for the characterization table's Comp. row, which "
+                        "wants the actual jointly-trained gate, not CLAS-separate")
     a = p.parse_args()
     a.run_dir = a.run_dir or run_dir_for(a.model)
 
@@ -919,6 +1018,16 @@ def main():
     if a.h_interference:
         plot_h_interference(model, tok, a.pairs, a.run_dir, a.limit, a.max_new_tokens,
                             a.batch_size, f"{a.run_dir}/mech/compose")
+        return
+    if a.joint_augment:
+        for spec in a.pairs:
+            try:
+                A, B = parse_attrs(spec)
+                stem = outpath(a.run_dir, "compose", f"compose_{A.slug}+{B.slug}").rsplit(".", 1)[0]
+                joint_pair_augment(model, tok, A, B, a.run_dir, a.limit, a.max_new_tokens,
+                                   a.batch_size, stem)
+            except (FileNotFoundError, SystemExit, KeyError) as e:
+                print(f"skip {spec}: {e}")
         return
     for spec in a.pairs:
         try:
