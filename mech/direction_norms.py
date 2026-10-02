@@ -26,7 +26,7 @@ import numpy as np
 import torch
 
 sys.path.insert(0, ".")
-from attributes import parse_attrs  # noqa: E402
+from attributes import EXTERNAL_EVAL, parse_attrs  # noqa: E402
 from data import probe_set  # noqa: E402
 from directions import collect  # noqa: E402
 from utils import MODEL, load_model, n_layers, run_dir_for, set_seed  # noqa: E402
@@ -90,6 +90,23 @@ def palette(n, cmap="turbo"):
         colors = getattr(plt.cm, cmap).colors
         return [colors[i % len(colors)] for i in range(n)]
     return [plt.cm.get_cmap(cmap)(i / max(n - 1, 1)) for i in range(n)]
+
+
+def distinct_colors(n, s=0.65, v=0.85):
+    """n hues spread by the golden angle (~137.5 deg) rather than evenly by
+    1/n -- unlike linear hue sampling (or tab20, which pairs each hue with a
+    light variant right next to it), this never clusters two adjacent-index
+    colors close in hue regardless of n, so it stays well-separated for an
+    arbitrary count like the 14 behaviours here (tab20's dark/light pairing
+    made several of them hard to tell apart in the 14-line plot)."""
+    import colorsys
+    golden = 0.6180339887498949
+    h = 0.08
+    out = []
+    for _ in range(n):
+        h = (h + golden) % 1.0
+        out.append(colorsys.hsv_to_rgb(h, s, v))
+    return out
 
 
 def plot_pca(run_dir, attr, pos_acts, neg_acts, depths):
@@ -157,29 +174,42 @@ def main():
             w.writerow([k] + [round(rows[k][l], 3) for l in layers])
     print(f"wrote {csv_path}")
 
-    # Languages dotted, behaviours solid -- with linestyle already separating
-    # the two groups, their colors are free to repeat (different colormaps
-    # per group -- tab10 for languages, tab20 for behaviours -- rather than
-    # one big palette stretched over all 23 keys).
+    # Three groups by linestyle -- languages dotted, "style" behaviours
+    # (cot/formality/humor) solid, "safety" behaviours (jailbreak/
+    # truthfulness/bias/toxicity -- EXTERNAL_EVAL in attributes.py, the ones
+    # whose direction/eval come from an external corpus rather than a
+    # register-contrast prompt) dash-dot, so the safety subset is visually
+    # distinguishable at a glance instead of blending into the other
+    # behaviours. With linestyle separating all three groups, their colors
+    # are free to repeat (different palettes per group -- tab10 (exactly 9
+    # distinct colors) for the 9 languages, golden-angle HSV for the 14
+    # behaviours as one shared pool, since tab20's dark/light pairs made
+    # adjacent behaviours hard to tell apart -- rather than one big palette
+    # stretched over all 23 keys).
     lang_keys = [k for k in keys if kinds[k] == "lang"]
     behav_keys = [k for k in keys if kinds[k] != "lang"]
+    style_keys = [k for k in behav_keys if kinds[k] not in EXTERNAL_EVAL]
+    safety_keys = [k for k in behav_keys if kinds[k] in EXTERNAL_EVAL]
     lang_colors = dict(zip(lang_keys, palette(len(lang_keys), cmap="tab10")))
-    behav_colors = dict(zip(behav_keys, palette(len(behav_keys), cmap="tab20")))
+    behav_colors = dict(zip(behav_keys, distinct_colors(len(behav_keys))))
 
     setup()
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=(5.6, 3.6))
     for k in lang_keys:
         ax.plot(layers, [rows[k][l] for l in layers], color=lang_colors[k], ls=":", lw=1.6)
-    for k in behav_keys:
+    for k in style_keys:
         ax.plot(layers, [rows[k][l] for l in layers], color=behav_colors[k], ls="-", lw=1.6)
+    for k in safety_keys:
+        ax.plot(layers, [rows[k][l] for l in layers], color=behav_colors[k], ls="-.", lw=1.6)
     ax.set_xlabel("Layer")
     ax.set_ylabel("Raw diff-in-means norm")
     save(fig, outpath(a.run_dir, "direction_norms", "direction_norms"))
 
     legend_rows = [
         [(lang_colors[k], ":", LANG_LABEL.get(k, k)) for k in lang_keys],
-        [(behav_colors[k], "-", BEHAVIOUR_LABEL.get(k, k)) for k in behav_keys],
+        [(behav_colors[k], "-", BEHAVIOUR_LABEL.get(k, k)) for k in style_keys],
+        [(behav_colors[k], "-.", BEHAVIOUR_LABEL.get(k, k)) for k in safety_keys],
     ]
     standalone_legend_rows(outpath(a.run_dir, "direction_norms", "direction_norms_legend"),
                           legend_rows)
