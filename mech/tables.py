@@ -647,13 +647,12 @@ def compose_table(run_dir):
     if not pairs:
         raise SystemExit(f"no compose_<pair>.json files under {comp_dir} -- run mech/compose.py first")
 
-    ortho, mdrop, coact_sep, coact_joint = [], [], [], []
+    coact_sep, coact_joint = [], []
     sign_sep, sign_joint, gate_pairs = [], [], []
     interf_caa, interf_sep, interf_joint = [], [], []
     interf_pairs = []  # pairs with at least a caa/separate reading, in `pairs` order -- for the bar chart
     for pair in pairs:
         c = json.load(open(f"{comp_dir}/compose_{pair}.json"))
-        ortho.append(float(np.mean(np.abs(c["ortho"]))))
         if "coactivation" in c and c["coactivation"]["gen"].get("jointclas") is not None:
             gate_pairs.append(pair)
             coact_sep.append(float(np.mean(np.abs(c["coactivation"]["gen"]["joint"]))))
@@ -670,11 +669,6 @@ def compose_table(run_dir):
                 interf_caa.append(float(np.mean(caa_vals)) if caa_vals else None)
                 interf_sep.append(float(np.mean(sep_vals)))
                 interf_joint.append(float(np.mean(joint_vals)) if joint_vals else None)
-        sub_path = f"{comp_dir}/compose_subspace_{pair}.json"
-        if os.path.exists(sub_path):
-            s = json.load(open(sub_path))
-            if "mean_margin_drop" in s:
-                mdrop.append(abs(s["mean_margin_drop"]))
 
     def _mean(vals):
         vals = [v for v in vals if v is not None]
@@ -685,61 +679,45 @@ def compose_table(run_dir):
     if gate_pairs:
         compose_gate_bar(run_dir, gate_pairs, sign_sep, sign_joint, coact_sep, coact_joint)
 
+    def _fmt(v):
+        return f"{v:.3f}" if v is not None else "--"
+
     rows = [
-        ["Direction orthogonality $\\overline{|\\cos(d_A,d_B)|}$", f"{np.mean(ortho):.3f}"],
-        ["Entanglement, margin drop $\\overline{|\\Delta|}$",
-         f"{np.mean(mdrop):.3f}" if mdrop else "--"],
-        ["Gate coactivation, separate $\\overline{|A\\times B|}$",
-         f"{np.mean(coact_sep):.3f}" if coact_sep else "--"],
-        ["Gate coactivation, joint $\\overline{|A\\times B|}$",
-         f"{np.mean(coact_joint):.3f}" if coact_joint else "--"],
-        ["Sign agreement, separate", f"{_mean(sign_sep):.3f}" if _mean(sign_sep) is not None else "--"],
-        ["Sign agreement, joint", f"{_mean(sign_joint):.3f}" if _mean(sign_joint) is not None else "--"],
-        ["Interference ratio, CAA $\\overline{\\|\\Delta_A+\\Delta_B\\|/(|a_A|+|a_B|)}$",
-         f"{_mean(interf_caa):.3f}" if _mean(interf_caa) is not None else "--"],
-        ["Interference ratio, CLAS separate $\\overline{\\|\\Delta_A+\\Delta_B\\|/(|a_A|+|a_B|)}$",
-         f"{np.mean(interf_sep):.3f}" if interf_sep else "--"],
-        ["Interference ratio, Joint-CLAS $\\overline{\\|\\Delta_A+\\Delta_B\\|/(|a_A|+|a_B|)}$",
-         f"{_mean(interf_joint):.3f}" if _mean(interf_joint) is not None else "--"],
+        ["Gate coactivation $\\overline{|A\\times B|}$", "--",
+         _fmt(_mean(coact_sep)), _fmt(_mean(coact_joint))],
+        ["Sign agreement", "--", _fmt(_mean(sign_sep)), _fmt(_mean(sign_joint))],
+        ["Interference ratio $\\overline{\\|\\Delta_A+\\Delta_B\\|/(|a_A|+|a_B|)}$",
+         _fmt(_mean(interf_caa)), _fmt(_mean(interf_sep)), _fmt(_mean(interf_joint))],
     ]
     n_jc = len(coact_sep)
     jc_note = (f" {n_jc} of those {len(pairs)} pairs have a joint-trained checkpoint on disk, "
-               "which the two coactivation rows are restricted to." if 0 < n_jc < len(pairs) else "")
+               "which the coactivation and sign agreement columns are restricted to." if 0 < n_jc < len(pairs) else "")
     _latex_table(
-        f"{run_dir}/mech/table_compose.tex", ["Metric", "Value"], rows,
+        f"{run_dir}/mech/table_compose.tex", ["Metric", "CAA", "CLAS (sep.)", "CLAS-Joint"], rows,
         caption=f"Composition diagnostics (mech/compose.py), averaged over all {len(pairs)} "
-                f"tested (language, behaviour) pairs.{jc_note} \\textbf{{Orthogonality}} is the "
-                "mean $|\\cos|$ between each pair's two extracted steering directions, averaged "
-                "over layers then pairs -- how aligned A's and B's directions already are, "
-                "before any composition. \\textbf{Entanglement} is the mean $|$margin drop$|$ "
-                "from the second-orthogonal-probe test (subspace\\_geometry): how much removing "
-                "A's direction from B's probe activations changes B's separability, read as a "
-                "standardized (Cohen's-d-style) margin rather than AUC, since AUC saturates at a "
-                "ceiling once B is already confidently separable and stops being sensitive to "
-                "further entanglement. \\textbf{Coactivation} is the mean "
+                f"tested (language, behaviour) pairs.{jc_note} \\textbf{{Coactivation}} is the mean "
                 "$|A\\text{'s gate}\\times B\\text{'s gate}|$ per layer over generated tokens: "
-                "\\emph{separate} composes two independently-trained CLAS gates by simply adding "
-                "them at inference; \\emph{joint} trains both gates together from the start. "
-                "\\textbf{Sign agreement} is the fraction of layers where the two gates do not "
-                "actively oppose each other ($a_A\\cdot a_B\\geq0$) -- 1.0 means never fighting. "
-                "Joint training raises coactivation while lowering sign agreement: the gates end "
-                "up firing harder together, more often in opposite senses, rather than learning "
-                "to avoid each other. See table\\_compose\\_gate.pdf for both broken out per pair "
-                "instead of averaged. \\textbf{Interference ratio} is $\\|\\Delta_A+\\Delta_B\\|$, the actual combined "
-                "injected vector's magnitude (exact, via the law of cosines: each attribute's "
-                "delta is its gate coefficient times a fixed unit direction), divided by "
-                "$|a_A|+|a_B|$, the no-interference upper bound -- by the triangle inequality this "
-                "is always in $[0,1]$; near 1 means the two gates barely cancel each other out, "
-                "well below 1 means they are pulling against each other and losing effective "
-                "steering strength. \\textbf{CAA} composes two independently-tuned constant "
-                "alphas; \\textbf{CLAS separate} composes two independently-trained gates; "
-                "\\textbf{Joint-CLAS} trains both gates together from the start. See "
-                "table\\_compose\\_interference.pdf for the same three numbers broken out per "
-                "pair instead of averaged.")
+                "\\textbf{CLAS (sep.)} composes two independently-trained CLAS gates by simply "
+                "adding them at inference; \\textbf{CLAS-Joint} trains both gates together from "
+                "the start. \\textbf{Sign agreement} is the fraction of layers where the two "
+                "gates do not actively oppose each other ($a_A\\cdot a_B\\geq0$) -- 1.0 means "
+                "never fighting. Joint training raises coactivation while lowering sign "
+                "agreement: the gates end up firing harder together, more often in opposite "
+                "senses, rather than learning to avoid each other. Neither metric applies to "
+                "CAA (no gate). See table\\_compose\\_gate.pdf for both broken out per pair "
+                "instead of averaged. \\textbf{Interference ratio} is $\\|\\Delta_A+\\Delta_B\\|$, "
+                "the actual combined injected vector's magnitude (exact, via the law of cosines: "
+                "each attribute's delta is its gate coefficient times a fixed unit direction), "
+                "divided by $|a_A|+|a_B|$, the no-interference upper bound -- by the triangle "
+                "inequality this is always in $[0,1]$; near 1 means the two gates barely cancel "
+                "each other out, well below 1 means they are pulling against each other and "
+                "losing effective steering strength. \\textbf{CAA} composes two "
+                "independently-tuned constant alphas; \\textbf{CLAS (sep.)} composes two "
+                "independently-trained gates; \\textbf{CLAS-Joint} trains both gates together "
+                "from the start. See table\\_compose\\_interference.pdf for the same three "
+                "numbers broken out per pair instead of averaged.")
     with open(f"{run_dir}/mech/table_compose.json", "w") as f:
         json.dump({"n_pairs": len(pairs), "n_jointclas_pairs": n_jc, "pairs": pairs,
-                   "orthogonality": float(np.mean(ortho)),
-                   "margin_drop_abs": float(np.mean(mdrop)) if mdrop else None,
                    "coactivation_separate": float(np.mean(coact_sep)) if coact_sep else None,
                    "coactivation_joint": float(np.mean(coact_joint)) if coact_joint else None,
                    "interference_caa": _mean(interf_caa),
