@@ -759,7 +759,8 @@ def compose_bounds_table(run_dir):
         if "instructed" not in d:
             continue
         cell = {}
-        for cond in ("baseline", "LAS", "CLAS"):
+        conds = ("baseline", "LAS", "CLAS") + (("joint",) if "joint" in d else ())
+        for cond in conds:
             for metric in ("proj", "norm"):
                 delta = np.array([d[cond]["gen"][i][metric] - d["instructed"]["gen"][i][metric]
                                    for i in range(len(d[cond]["gen"]))
@@ -805,7 +806,7 @@ def compose_logitlens_table(run_dir, from_layer=0):
             continue
         base_mean, base_last = float(np.mean(kl["baseline"][from_layer:])), float(kl["baseline"][-1])
         cell = {"base_mean": base_mean, "base_last": base_last}
-        for cond in ("LAS", "CLAS"):
+        for cond in ("LAS", "CLAS") + (("joint",) if "joint" in kl else ()):
             m, last = float(np.mean(kl[cond][from_layer:])), float(kl[cond][-1])
             cell[f"{cond}_mean"], cell[f"{cond}_last"] = m, last
             cell[f"{cond}_red_mean"], cell[f"{cond}_red_last"] = base_mean - m, base_last - last
@@ -890,32 +891,40 @@ def compose_summary_table(run_dir, kl_from_layer=None):
 
     kl_label = (f"KL($\\cdot\\Vert$prompted), layers $\\geq${kl_from_layer}"
                if kl_from_layer is not None else "KL($\\cdot\\Vert$prompted)")
+    # "(J)CLAS" column: the actual jointly-trained gate (mech/compose.py's
+    # joint_pair_augment, reading sensing_joint.py's checkpoint) where a pair
+    # has one, falling back to CLAS-separate for any pair that doesn't --
+    # NOT the same condition as table_compose_bounds.tex's own "CLAS" column,
+    # which stays CLAS-separate throughout (see that table's caption).
     rows = [
         ("Proj. $\\overline{|\\Delta|}$ vs. instr.",
          avg(proj, lambda c: c["baseline_proj_absmean"]),
-         avg(proj, lambda c: c["LAS_proj_absmean"]), avg(proj, lambda c: c["CLAS_proj_absmean"])),
+         avg(proj, lambda c: c["LAS_proj_absmean"]),
+         avg(proj, lambda c: c.get("joint_proj_absmean", c["CLAS_proj_absmean"]))),
         (kl_label,
          avg(kl, lambda c: c["base_mean"]),
-         avg(kl, lambda c: c["LAS_mean"]), avg(kl, lambda c: c["CLAS_mean"])),
+         avg(kl, lambda c: c["LAS_mean"]),
+         avg(kl, lambda c: c.get("joint_mean", c["CLAS_mean"]))),
         ("EMD vs. instr.",
          avg(emd, lambda c: (c["baseline"]["pc1"] + c["baseline"]["pc2"]) / 2),
          avg(emd, lambda c: (c["LAS"]["pc1"] + c["LAS"]["pc2"]) / 2),
-         avg(emd, lambda c: (c["CLAS"]["pc1"] + c["CLAS"]["pc2"]) / 2)),
+         avg(emd, lambda c: ((c.get("joint") or c["CLAS"])["pc1"] + (c.get("joint") or c["CLAS"])["pc2"]) / 2)),
     ]
     extra_caption = (f" KL is restricted to layers {kl_from_layer} onward." if kl_from_layer is not None else "")
-    header = ["Metric ($\\downarrow$)", "Baseline", "CAA", "CLAS"]
-    body = [[name, f"{base:.2f}", f"{las:.2f}", f"{clas:.2f}"] for name, base, las, clas in rows]
+    header = ["Metric ($\\downarrow$)", "Baseline", "CAA", "(J)CLAS"]
+    body = [[name, f"{base:.2f}", f"{las:.2f}", f"{jclas:.2f}"] for name, base, las, jclas in rows]
     _latex_table(f"{run_dir}/mech/table_compose_summary.tex", header, body,
                  caption="Composed analogue of Table~\\ref{fig:characterization-quantitative}: "
                          "one number per analysis (table\\_compose\\_bounds/logitlens/emd), "
                          "averaged over every tested (language, behaviour) pair, for the composed "
-                         "CAA (two independently-tuned constant alphas, summed) and composed CLAS "
-                         "(the two trained gates, summed) conditions -- same anchor and direction "
-                         "of comparison as the single-attribute table: how far a condition ends up "
-                         "from plain prompting (now instructed with both attributes at "
-                         "once)." + extra_caption)
+                         "CAA (two independently-tuned constant alphas, summed) and the actual "
+                         "jointly-trained gate (Joint-CLAS, mech/compose.py's joint\\_pair\\_augment "
+                         "-- falls back to CLAS-separate for any pair without a joint-trained "
+                         "checkpoint on disk) -- same anchor and direction of comparison as the "
+                         "single-attribute table: how far a condition ends up from plain prompting "
+                         "(now instructed with both attributes at once)." + extra_caption)
     with open(f"{run_dir}/mech/table_compose_summary.json", "w") as f:
-        json.dump({name: {"Baseline": base, "CAA": las, "CLAS": clas} for name, base, las, clas in rows},
+        json.dump({name: {"Baseline": base, "CAA": las, "JointCLAS": jclas} for name, base, las, jclas in rows},
                   f, indent=1)
 
 
