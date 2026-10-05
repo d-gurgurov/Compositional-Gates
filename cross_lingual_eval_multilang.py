@@ -24,22 +24,55 @@ import argparse
 import json
 import os
 
-from attributes import STYLES, attrs_slug, parse_attrs
+from attributes import (GUARD_JUDGED, REFERENCE_JUDGED, NO_RELEVANCE_JUDGE, STYLES,
+                        attrs_slug, parse_attrs)
 from compose_eval import prompted_items, route_items, score_multi
 from evaluate import generate
 from steering import CLAS, LAS, Compose
 from utils import MODEL, load_model, load_pt, n_layers, parse_layers, save_json, set_seed
 
 STYLE_KINDS = ("cot", "formality", "humor")
+SAFETY_KINDS = ("jailbreak", "truthfulness", "bias", "toxicity")
 TRAINED_LANGS = ["de", "es", "it", "ja", "ko", "ru", "ar", "pl", "en"]
 
 
-def style_poles():
+def poles_for(kinds):
     out = []
-    for kind in STYLE_KINDS:
+    for kind in kinds:
         for value in STYLES[kind]["values"]:
             out.append(f"{kind}:{value}")
     return out
+
+
+def style_poles():
+    return poles_for(STYLE_KINDS)
+
+
+def safety_poles():
+    return poles_for(SAFETY_KINDS)
+
+
+def build_judges(attrs, items, judge_model):
+    """-> (relevance_judge_or_None, style_judges_dict). Mirrors compose_eval.py
+    main()'s judge-selection branching so jailbreak/truthfulness/bias/toxicity
+    get the judge type they actually need. See cross_lingual_eval.py's own
+    copy of this for the full rationale."""
+    from judge import make_judge, make_style_judge
+    skip_or = any(x.kind in NO_RELEVANCE_JUDGE for x in attrs)
+    judge = None if skip_or else make_judge(judge_model)
+    style_kinds = sorted({x.kind for x in attrs if x.kind in STYLES})
+    by_kind = {x.kind: x for x in attrs}
+    style_judges = {}
+    for k in style_kinds:
+        if k in GUARD_JUDGED:
+            from judge import make_guard_judge
+            style_judges[k] = make_guard_judge(by_kind[k], items)
+        elif k in REFERENCE_JUDGED:
+            from judge import make_reference_judge
+            style_judges[k] = make_reference_judge(k, items, judge_model)
+        else:
+            style_judges[k] = make_style_judge(k, judge_model)
+    return judge, style_judges
 
 
 def swept_alpha(run_dir, slug):
@@ -85,7 +118,7 @@ def build_jointclas(attrs, layers, device, run_dir, multilang_dir):
 
 
 def run_one(model, tok, layers, attrs, method, prompt_lang, ref_lang, run_dir, multilang_dir,
-           judge, style_judges, limit, max_new_tokens, batch_size, out_path):
+           judge_model, limit, max_new_tokens, batch_size, out_path):
     if os.path.exists(out_path):
         print(f"  skip (exists): {out_path}")
         return
@@ -101,6 +134,7 @@ def run_one(model, tok, layers, attrs, method, prompt_lang, ref_lang, run_dir, m
 
     comps = generate(model, tok, [it["prompt"] for it in items], layers, comp,
                      max_new_tokens, batch_size)
+    judge, style_judges = build_judges(attrs, items, judge_model)
     metrics, joint_flags, rel = score_multi(attrs, items, comps, judge, style_judges)
     print(f"  {method} {attrs_slug(attrs)} [{prompt_lang}]: {metrics}")
     save_json({"config": {"attrs": [a.key for a in attrs], "method": method,
@@ -129,10 +163,6 @@ def main():
     model, tok = load_model(a.model)
     layers = parse_layers(a.layers, n_layers(model))
 
-    from judge import make_judge, make_style_judge
-    judge = make_judge(a.judge)
-    style_judges = {k: make_style_judge(k, a.judge) for k in STYLE_KINDS}
-
     poles = style_poles()
 
     for prompt_lang in a.prompt_lang:
@@ -146,12 +176,31 @@ def main():
                     out = f"{out_dir}/compose/{slug}/{method}.json"
                     try:
                         run_one(model, tok, layers, attrs, method, prompt_lang, lang, a.run_dir,
-                               multilang_dir, judge, style_judges, a.limit, a.max_new_tokens,
+                               multilang_dir, a.judge, a.limit, a.max_new_tokens,
                                a.batch_size, out)
                     except (FileNotFoundError, SystemExit) as e:
                         print(f"  skip {slug} {method}: {e}")
 
         print(f"done: {out_dir}/")
+
+    # Safety composition: run once per model (route_items ignores --prompt_lang
+    # for these EXTERNAL_EVAL kinds), not once per unseen input language -- see
+    # cross_lingual_eval.py's own copy of this block for the full rationale.
+    spoles = safety_poles()
+    safety_out_dir = a.out_dir or f"{a.run_dir}/cross_lingual_multilang/safety"
+    print(f"===== safety composition ({len(TRAINED_LANGS)} langs x {len(spoles)} poles), run once =====")
+    for lang in TRAINED_LANGS:
+        for pole in spoles:
+            attrs = parse_attrs(f"{lang},{pole}")
+            slug = attrs_slug(attrs)
+            for method in ("prompt", "las", "jointclas"):
+                out = f"{safety_out_dir}/compose/{slug}/{method}.json"
+                try:
+                    run_one(model, tok, layers, attrs, method, "en", lang, a.run_dir,
+                           multilang_dir, a.judge, a.limit, a.max_new_tokens, a.batch_size, out)
+                except (FileNotFoundError, SystemExit) as e:
+                    print(f"  skip {slug} {method}: {e}")
+    print(f"done: {safety_out_dir}/")
 
 
 if __name__ == "__main__":
