@@ -124,12 +124,12 @@ def main():
     layers, mean, std = layer_profile(D, attrs)
     if layers is not None:
         mean_a, std_a = np.array(mean), np.array(std)
-        fig, ax = plt.subplots(figsize=SMALL)
+        fig, ax = plt.subplots(figsize=(SMALL[0], SMALL[1] - 0.8))
         ax.fill_between(layers, mean_a - std_a, mean_a + std_a, color=C[0], alpha=0.15, lw=0)
         ax.plot(layers, mean, color=C[0], lw=2.0)
         ax.axhline(0, color="k", lw=0.6)
         ax.set_ylim(-0.1, 1.0)
-        ax.set_xlabel("Layer"); ax.set_ylabel("Mean cosine (lang., attr.)")
+        ax.set_xlabel("Layer"); ax.set_ylabel("Cos. (lang., attr.)")
         save(fig, f"{out_dir}/lang_vs_attribute_by_layer.pdf")
         with open(f"{out_dir}/lang_vs_attribute_by_layer.json", "w") as f:
             json.dump({"layers": layers, "mean_cos": mean, "std_cos": std}, f, indent=1)
