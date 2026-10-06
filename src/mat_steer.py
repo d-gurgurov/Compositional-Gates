@@ -32,9 +32,11 @@ from torch import nn
 
 from attributes import GUARD_JUDGED, NO_RELEVANCE_JUDGE, REFERENCE_JUDGED, STYLES, attrs_slug, parse_attrs
 from compose_eval import route_items, score_multi
-from directions import collect
+import json
+
 from evaluate import generate
-from utils import MODEL, load_model, n_layers, save_json, set_seed
+from steering import BlockIntervention, get_blocks
+from utils import MODEL, chat, load_model, n_layers, save_json, set_seed
 
 SITE = "o_proj_in"
 
@@ -76,26 +78,78 @@ def ortho_loss(theta):
     return loss
 
 
-def train_mat_steer(model, tok, attrs, layer, n_probe=900, batch_size=90, train_batch_size=96,
-                    epochs=100, lr=1e-3, sigma=2.0, theta_init="randn", lambda_mmd=1.0,
-                    lambda_pos=0.9, lambda_sparse=0.9, lambda_ortho=0.1, seed=0):
-    torch.manual_seed(seed)
+@torch.no_grad()
+def last_token_acts(model, tok, texts, layer, batch_size):
+    """(N, d) o_proj-input activations at the last token of each already-templated text."""
+    out = []
+    for i in range(0, len(texts), batch_size):
+        enc = tok(texts[i : i + batch_size], return_tensors="pt", padding=True, add_special_tokens=False)
+        enc = {k: v.to(model.device) for k, v in enc.items()}
+        with BlockIntervention(model, [layer], site=SITE, capture=True) as hooks:
+            model(**enc)
+        out.append(hooks.stacked()[layer])
+    return torch.cat(out).to(model.device)
+
+
+@torch.no_grad()
+def all_token_acts(model, tok, texts, layer, batch_size):
+    """(N_tokens, d) o_proj-input activations at every real (non-pad) token of each templated text."""
+    out = []
+    for i in range(0, len(texts), batch_size):
+        enc = tok(texts[i : i + batch_size], return_tensors="pt", padding=True, add_special_tokens=False)
+        mask = enc["attention_mask"].bool()
+        enc = {k: v.to(model.device) for k, v in enc.items()}
+        store = {}
+        blk = get_blocks(model)[layer].self_attn.o_proj
+        h_ = blk.register_forward_pre_hook(lambda _m, args: store.setdefault("h", args[0].detach().float().cpu()))
+        model(**enc)
+        h_.remove()
+        out.append(store["h"][mask])
+    return torch.cat(out).to(model.device)
+
+
+def probe_tasks(model, tok, attrs, layer, n_probe, batch_size):
     tasks = []
     for a in attrs:
         pos, neg = a.probe(n=n_probe)
-        acts = [collect(model, tok, x, [layer], batch_size, a.probe_as_chat, site=SITE)[layer].to(model.device)
-                for x in (pos, neg)]
+        acts = [last_token_acts(model, tok, [chat(tok, x) if a.probe_as_chat else x for x in side], layer, batch_size)
+                for side in (pos, neg)]
         tasks.append(acts)
-    T, d = len(attrs), tasks[0][0].shape[-1]
+    return tasks
+
+
+def paired_tasks(model, tok, attrs, layer, gold_dir, batch_size, max_new_tokens, tokens="last"):
+    """Paper-style data for a (language, behaviour) pair: positives are teacher
+    completions that show both attributes (runs/gold joint files), negatives are
+    the base model's own unsteered completions to the same prompts. Activations
+    are taken at the last token of prompt + response."""
+    lang = next(a for a in attrs if a.kind == "lang")
+    behav = next(a for a in attrs if a.kind != "lang")
+    rows = [json.loads(l) for l in open(f"{gold_dir}/joint_{behav.slug}_{lang.value}.jsonl")]
+    prompts = [r["prompt"] for r in rows]
+    pos_texts = [chat(tok, r["prompt"]) + r["completion"] for r in rows]
+    base = generate(model, tok, prompts, [layer], None, max_new_tokens, batch_size)
+    neg_texts = [chat(tok, p) + c for p, c in zip(prompts, base)]
+    print(f"[mat-steer] paired data: {len(pos_texts)} positive (gold) / {len(neg_texts)} negative (base) per attribute")
+    act_fn = all_token_acts if tokens == "all" else last_token_acts
+    acts = [act_fn(model, tok, texts, layer, batch_size) for texts in (pos_texts, neg_texts)]
+    return [acts for _ in attrs]
+
+
+def train_mat_steer(tasks, batch_size=90, train_batch_size=96, epochs=100, lr=1e-3, sigma=2.0,
+                    theta_init="randn", lambda_mmd=1.0, lambda_pos=0.9, lambda_sparse=0.9,
+                    lambda_ortho=0.1, seed=0):
+    torch.manual_seed(seed)
+    T, d = len(tasks), tasks[0][0].shape[-1]
+    dev = tasks[0][0].device
     if theta_init == "randn":
-        theta0 = torch.randn(T, d, device=model.device)
-    else:  # diffmean: each theta starts at its attribute's raw mean difference (diagnostic only)
+        theta0 = torch.randn(T, d, device=dev)
+    else:  # diffmean: diagnostic only
         theta0 = torch.stack([P.mean(0) - N.mean(0) for P, N in tasks])
-    gate = MATSteerGate(d, T, theta0).to(model.device)
+    gate = MATSteerGate(d, T, theta0).to(dev)
     opt = torch.optim.Adam(gate.parameters(), lr=lr)
     min_samples = min(min(len(p), len(n)) for p, n in tasks)
     ebs = max(1, min(train_batch_size // (2 * T), min_samples))
-    dev = model.device
     sigmas = [sigma if sigma > 0 else median_bandwidth(torch.cat([P, N])) for P, N in tasks]
     for t, (P, N) in enumerate(tasks):
         print(f"[mat-steer] attr {t}: |a| {torch.cat([P, N]).norm(dim=-1).mean():.1f} "
@@ -153,12 +207,17 @@ class MATSteer:
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--attrs", required=True, help="target attributes, e.g. 'de,humor:funny'")
-    p.add_argument("--layer", type=int, default=-1, help="intervention layer; default 14/32 of the depth (14 for Llama-3.1-8B)")
+    p.add_argument("--layer", type=int, default=-1, help="intervention layer; default the middle layer, n_layers // 2")
     p.add_argument("--n_probe", type=int, default=900)
     p.add_argument("--epochs", type=int, default=100)
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--sigma", type=float, default=2.0, help="MMD kernel bandwidth (released code: 2.0); 0 = median pairwise distance per attribute")
     p.add_argument("--theta_init", default="randn", choices=["randn", "diffmean"])
+    p.add_argument("--data", default="probe", choices=["probe", "paired"],
+                   help="probe: instruction probes (attributes.py); paired: gold teacher completions vs base completions")
+    p.add_argument("--gold_dir", default="runs/gold/qwen3-30b-a3b-instruct-2507")
+    p.add_argument("--tokens", default="last", choices=["last", "all"],
+                   help="paired data only: last = last token of x||y; all = every token of x||y (paper)")
     p.add_argument("--lambda_mmd", type=float, default=1.0)
     p.add_argument("--train_batch_size", type=int, default=96)
     p.add_argument("--lambda_pos", type=float, default=0.9)
@@ -178,12 +237,15 @@ def main():
         print("note: <2 attributes; MAT-Steer is a compositional-only baseline")
     set_seed(0)
     model, tok = load_model(a.model)
-    layer = a.layer if a.layer >= 0 else round(n_layers(model) * 14 / 32)
+    layer = a.layer if a.layer >= 0 else n_layers(model) // 2
     ref_lang = next((x.value for x in attrs if x.kind == "lang"), "en")
 
-    gate = train_mat_steer(model, tok, attrs, layer, a.n_probe, a.batch_size, a.train_batch_size,
-                           a.epochs, a.lr, a.sigma, a.theta_init, a.lambda_mmd, a.lambda_pos,
-                           a.lambda_sparse, a.lambda_ortho)
+    if a.data == "paired":
+        tasks = paired_tasks(model, tok, attrs, layer, a.gold_dir, a.batch_size, a.max_new_tokens, a.tokens)
+    else:
+        tasks = probe_tasks(model, tok, attrs, layer, a.n_probe, a.batch_size)
+    gate = train_mat_steer(tasks, a.batch_size, a.train_batch_size, a.epochs, a.lr, a.sigma,
+                           a.theta_init, a.lambda_mmd, a.lambda_pos, a.lambda_sparse, a.lambda_ortho)
     mat = MATSteer(gate)
 
     items = route_items(attrs, a.prompt_lang, ref_lang)
