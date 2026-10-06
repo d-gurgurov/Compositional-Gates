@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 
 MODEL="${MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
 SKIP_RUN="${SKIP_RUN:-0}"
