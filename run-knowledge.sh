@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 
 # Knowledge/reasoning-retention eval (knowledge.py): does steering hurt MMLU/
 # ARC-Easy/ARC-Challenge/Winogrande accuracy, and how much less does CLAS cost
@@ -50,4 +52,4 @@ ARGS=(--model "$MODEL" --run_dir "$RUN_DIR" --benchmarks "$BENCHMARKS" --split "
 [ -n "$OUT_DIR" ] && ARGS+=(--out_dir "$OUT_DIR")
 
 echo "########## knowledge.py: $BENCHMARKS retention, $(echo "$ATTRS" | tr ',' '\n' | wc -l) attributes, ${#PAIRS[@]} pairs ##########"
-python knowledge.py "${ARGS[@]}"
+python src/knowledge.py "${ARGS[@]}"
