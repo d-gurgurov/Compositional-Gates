@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 
 # Offline by default: everything (models, judges, teachers, datasets) is already in
 # the local HF cache, and going to the Hub anyway costs a request per load that gets
@@ -197,7 +199,7 @@ if [ -n "$DISTILL_TEACHER" ]; then
   [ "$LANGS_ONLY" = 1 ] || for B in "${BEHAVIORS[@]}"; do
     selfdistill_only "$B" && continue
     SB=$(attr_slug "$B")
-    [ -s "$GOLD/$SB.jsonl" ] || python distill.py --attr "$B" --n "$DISTILL_N" \
+    [ -s "$GOLD/$SB.jsonl" ] || python src/distill.py --attr "$B" --n "$DISTILL_N" \
         --teacher "$DISTILL_TEACHER" --judge "$JUDGE_MODEL" --out "$GOLD/$SB.jsonl"
   done
 fi
@@ -211,7 +213,7 @@ for MODEL in "${MODELS[@]}"; do
   DDATA=${GOLD:-$DISTILL}   # gate targets: shared gold set if a teacher was set, else self-distill
   S=$R/single
   # Scale-dependent hyperparameters, set by hand from each model's median residual
-  # norm ||h|| (python calibrate_alpha.py --model <id>). Alpha grid = N_ALPHA
+  # norm ||h|| (python src/calibrate_alpha.py --model <id>). Alpha grid = N_ALPHA
   # equidistant points, top ~0.2-0.4x the p10 (early-layer) ||h|| -- the median
   # is misleading since alpha is added at every layer and norms grow with depth
   # (Gemma-2-9B degenerates at ~20; sweep-checked on es/ar);
@@ -249,7 +251,7 @@ for MODEL in "${MODELS[@]}"; do
   # skipped if already cached, same as the behaviours section below (re-extract
   # by deleting the file, or set CLAS_ONLY=1 which also skips the LAS sweep/eval)
   if ! [ -f "$DIRS/directions_$(set -- $LANGS; echo "$1").pt" ]; then
-  python directions.py --langs "$(echo $LANGS | tr ' ' ,)" --model "$MODEL" \
+  python src/directions.py --langs "$(echo $LANGS | tr ' ' ,)" --model "$MODEL" \
       --n_probe "$NPROBE" --probe_style "$PROBE_STYLE" --batch_size "$BATCH_SIZE" --out_dir "$DIRS"
   fi
 
@@ -266,17 +268,17 @@ for MODEL in "${MODELS[@]}"; do
     # a different PROMPT_LANG), only the sweep is cached. Sweep uses the same
     # PROMPT_LANG as the main eval (n_tune per source language under "mixed",
     # via N_TUNE_ARGS), just a smaller slice -- see sweep_las.py --prompt_lang.
-    [ -f "$SW" ] || python sweep_las.py --lang "$L" --model "$MODEL" --directions "$D" \
+    [ -f "$SW" ] || python src/sweep_las.py --lang "$L" --model "$MODEL" --directions "$D" \
         --alpha_min "$ALPHA_MIN" --alpha_max "$ALPHA_MAX" --n_alpha "$N_ALPHA" \
         --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" "${N_TUNE_ARGS[@]}" $JUDGE --out "$SW"
     if [ "$SWEEP_ONLY" = 1 ]; then continue; fi
     BEST=$(python -c "import json;print(json.load(open('$SW'))['best']['alpha'])")
-    [ -f "$E/las.json" ] || python evaluate.py --lang "$L" --method las --alpha "$BEST" --model "$MODEL" \
+    [ -f "$E/las.json" ] || python src/evaluate.py --lang "$L" --method las --alpha "$BEST" --model "$MODEL" \
         --directions "$D" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
         --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --record_alphas "$A/las.pt" --out "$E/las.json"
 
     # prompting upper bound
-    [ -f "$E/prompt.json" ] || python evaluate.py --lang "$L" --method prompt --model "$MODEL" --directions "$D" \
+    [ -f "$E/prompt.json" ] || python src/evaluate.py --lang "$L" --method prompt --model "$MODEL" --directions "$D" \
         --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
         --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --out "$E/prompt.json"
     fi  # CLAS_ONLY
@@ -290,7 +292,7 @@ for MODEL in "${MODELS[@]}"; do
     # canonical (unsuffixed) path.
     AT="$SENSE_ANCHOR_TARGET"
     if [ -f "$SENS/sensing_$L.pt" ]; then
-      [ -f "$E/clas.json" ] || python evaluate.py --lang "$L" --method clas --model "$MODEL" --directions "$D" \
+      [ -f "$E/clas.json" ] || python src/evaluate.py --lang "$L" --method clas --model "$MODEL" --directions "$D" \
           --sensing "$SENS/sensing_$L.pt" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
           --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --record_alphas "$A/clas.pt" --out "$E/clas.json"
       stamp_hparams_from_pt "$SENS/sensing_$L.pt" "$E/clas.json"
@@ -300,10 +302,10 @@ for MODEL in "${MODELS[@]}"; do
         for ANCHOR in $SENSE_ANCHORS; do
           SP="$SENS/sensing_${L}_lr${LR_W}_a${ANCHOR}.pt"
           EP="$E/clas_lr${LR_W}_a${ANCHOR}.json"
-          [ -f "$SP" ] || python sensing.py --attr "$L" --model "$MODEL" --directions "$D" \
+          [ -f "$SP" ] || python src/sensing.py --attr "$L" --model "$MODEL" --directions "$D" \
               --lr_w "$LR_W" --lr_b "$LR_B" $SENSE_ARGS --anchor "$ANCHOR" \
               "${ANCHOR_FINAL_ARGS[@]}" "${VAR_REG_ARGS[@]}" --anchor_target "$AT" --out "$SP"
-          [ -f "$EP" ] || python evaluate.py --lang "$L" --method clas --model "$MODEL" --directions "$D" \
+          [ -f "$EP" ] || python src/evaluate.py --lang "$L" --method clas --model "$MODEL" --directions "$D" \
               --sensing "$SP" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
               --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE \
               --record_alphas "$A/clas_lr${LR_W}_a${ANCHOR}.pt" --out "$EP"
@@ -319,12 +321,12 @@ for MODEL in "${MODELS[@]}"; do
     fi
 
     # how does the learned coefficient compare to the constant one, by layer?
-    python analyze.py las="$A/las.pt" clas="$A/clas.pt" \
+    python src/analyze.py las="$A/las.pt" clas="$A/clas.pt" \
         --csv "$S/figures/alpha_stats_$L.csv" --fig "$S/figures/alpha_by_layer_$L.pdf"
   done
 
   # 4. final table: prompting vs best constant alpha vs contextual alpha
-  [ "$SWEEP_ONLY" = 1 ] || python table.py --langs "$(echo ${RUN_LANGS:-$LANGS} | tr ' ' ,)" --eval_dir "$S/eval" \
+  [ "$SWEEP_ONLY" = 1 ] || python src/table.py --langs "$(echo ${RUN_LANGS:-$LANGS} | tr ' ' ,)" --eval_dir "$S/eval" \
       --out_dir "$S/tables" --model_name "$MODEL"
   fi  # BEHAVIORS_ONLY
 
@@ -332,7 +334,7 @@ for MODEL in "${MODELS[@]}"; do
 
   # ---- behaviours: the same 4 steps, one non-language attribute at a time ----
   BEHAVIOR_CSV=$(IFS=,; echo "${BEHAVIORS[*]}")
-  python directions.py --attrs "$BEHAVIOR_CSV" --model "$MODEL" \
+  python src/directions.py --attrs "$BEHAVIOR_CSV" --model "$MODEL" \
       --n_probe "$NPROBE" --batch_size "$BATCH_SIZE" --out_dir "$DIRS"
 
   for B in "${BEHAVIORS[@]}"; do
@@ -343,16 +345,16 @@ for MODEL in "${MODELS[@]}"; do
     SW="$S/sweeps/las_sweep_$SLUG_B.json"
 
     # constant-alpha LAS: grid search (skipped if already cached), then evaluate
-    [ -f "$SW" ] || python sweep_las.py --attr "$B" --model "$MODEL" --directions "$D" \
+    [ -f "$SW" ] || python src/sweep_las.py --attr "$B" --model "$MODEL" --directions "$D" \
         --alpha_min "$ALPHA_MIN" --alpha_max "$(alpha_max_for "$B")" --n_alpha "$N_ALPHA" \
         --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" "${N_TUNE_ARGS[@]}" $JUDGE --out "$SW"
     BEST=$(python -c "import json;print(json.load(open('$SW'))['best']['alpha'])")
-    [ -f "$E/las.json" ] || python compose_eval.py --attrs "$B" --method las --alpha "$BEST" --model "$MODEL" \
+    [ -f "$E/las.json" ] || python src/compose_eval.py --attrs "$B" --method las --alpha "$BEST" --model "$MODEL" \
         --dir_dir "$DIRS" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
         --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --record_alphas "$A/las" --out "$E/las.json"
 
     # prompting upper bound
-    [ -f "$E/prompt.json" ] || python compose_eval.py --attrs "$B" --method prompt --model "$MODEL" --dir_dir "$DIRS" \
+    [ -f "$E/prompt.json" ] || python src/compose_eval.py --attrs "$B" --method prompt --model "$MODEL" --dir_dir "$DIRS" \
         --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
         --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --out "$E/prompt.json"
 
@@ -362,7 +364,7 @@ for MODEL in "${MODELS[@]}"; do
     # fixed at $LR_B); every candidate's sensing.pt/eval json is kept (suffixed
     # _lr<value>_a<value>) next to the winning copy at the canonical path.
     if [ -f "$SENS/sensing_$SLUG_B.pt" ]; then
-      [ -f "$E/clas.json" ] || python compose_eval.py --attrs "$B" --method clas --model "$MODEL" \
+      [ -f "$E/clas.json" ] || python src/compose_eval.py --attrs "$B" --method clas --model "$MODEL" \
           --dir_dir "$DIRS" --sens_dir "$SENS" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
           --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --record_alphas "$A/clas" --out "$E/clas.json"
       stamp_hparams_from_pt "$SENS/sensing_$SLUG_B.pt" "$E/clas.json"
@@ -376,7 +378,7 @@ sys.exit(0 if parse_attrs('$B')[0].steerable_target else 1)"; then
           toxicity:toxic)    DD=$DISTILL; TEA="--teacher $TOXIC_TEACHER" ;;
           *)                 DD=$DDATA;   TEA="${DISTILL_TEACHER:+--teacher $DISTILL_TEACHER}" ;;
         esac
-        [ -s "$DD/$SLUG_B.jsonl" ] || python distill.py --attr "$B" --n "$DISTILL_N" \
+        [ -s "$DD/$SLUG_B.jsonl" ] || python src/distill.py --attr "$B" --n "$DISTILL_N" \
             --model "$MODEL" $TEA --judge "$JUDGE_MODEL" --out "$DD/$SLUG_B.jsonl"
         SENS_DATA_ARGS=(--data "$DD/$SLUG_B.jsonl")
       fi
@@ -386,12 +388,12 @@ sys.exit(0 if parse_attrs('$B')[0].steerable_target else 1)"; then
         for ANCHOR in $SENSE_ANCHORS; do
           LRDIR="$SENS/lr_sweep/lr_${LR_W}_a${ANCHOR}"
           EP="$E/clas_lr${LR_W}_a${ANCHOR}.json"
-          [ -f "$LRDIR/sensing_$SLUG_B.pt" ] || python sensing.py --attr "$B" --model "$MODEL" --directions "$D" \
+          [ -f "$LRDIR/sensing_$SLUG_B.pt" ] || python src/sensing.py --attr "$B" --model "$MODEL" --directions "$D" \
               "${SENS_DATA_ARGS[@]}" --lr_w "$LR_W" --lr_b "$LR_B" $SENSE_ARGS --anchor "$ANCHOR" \
               "${ANCHOR_FINAL_ARGS[@]}" "${VAR_REG_ARGS[@]}" --anchor_target "$SENSE_ANCHOR_TARGET" \
               --out "$LRDIR/sensing_$SLUG_B.pt" \
             || { echo "[run.sh] $B: sensing failed at lr_w=$LR_W anchor=$ANCHOR; skipping this candidate"; continue; }
-          [ -f "$EP" ] || python compose_eval.py --attrs "$B" --method clas --model "$MODEL" \
+          [ -f "$EP" ] || python src/compose_eval.py --attrs "$B" --method clas --model "$MODEL" \
               --dir_dir "$DIRS" --sens_dir "$LRDIR" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
               --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --record_alphas "$A/clas_lr${LR_W}_a${ANCHOR}" --out "$EP"
           LR_JSONS+=("$EP"); LR_OK+=("$LR_W"); ANCHOR_OK+=("$ANCHOR")
@@ -411,11 +413,11 @@ sys.exit(0 if parse_attrs('$B')[0].steerable_target else 1)"; then
     fi
 
     # how does the learned coefficient compare to the constant one, by layer?
-    python analyze.py las="$A/las/$SLUG_B.pt" clas="$A/clas/$SLUG_B.pt" \
+    python src/analyze.py las="$A/las/$SLUG_B.pt" clas="$A/clas/$SLUG_B.pt" \
         --csv "$S/figures/alpha_stats_$SLUG_B.csv" --fig "$S/figures/alpha_by_layer_$SLUG_B.pdf"
   done
 
   # one table across every behaviour and method -- separate from the language
-  python compose_table.py --dir "$S/eval_behaviors" --methods none,prompt,las,clas \
+  python src/compose_table.py --dir "$S/eval_behaviors" --methods none,prompt,las,clas \
       --out "$S/tables/behaviors_summary.csv"
 done
