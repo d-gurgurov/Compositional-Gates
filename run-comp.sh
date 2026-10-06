@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 
 # Offline by default: everything (models, judges, teachers, datasets) is already in
 # the local HF cache, and going to the Hub anyway costs a request per load that gets
@@ -236,7 +238,7 @@ if [ -n "$DISTILL_TEACHER" ]; then
     for ATTR in "${_CA[@]}"; do
       selfdistill_only "$ATTR" && continue
       SB=$(attr_slug "$ATTR")
-      [ -s "$GOLD/$SB.jsonl" ] || python distill.py --attr "$ATTR" --n "$DISTILL_N" \
+      [ -s "$GOLD/$SB.jsonl" ] || python src/distill.py --attr "$ATTR" --n "$DISTILL_N" \
           --teacher "$DISTILL_TEACHER" --judge "$JUDGE_MODEL" --out "$GOLD/$SB.jsonl"
     done
   done
@@ -251,7 +253,7 @@ for MODEL in "${MODELS[@]}"; do
   DISTILL=$R/distill   # shared across combos
   DDATA=${GOLD:-$DISTILL}   # gate targets: shared gold set if a teacher was set, else self-distill
   # Scale-dependent hyperparameters, set by hand from each model's median residual
-  # norm ||h|| (python calibrate_alpha.py --model <id>). Alpha grid = N_ALPHA
+  # norm ||h|| (python src/calibrate_alpha.py --model <id>). Alpha grid = N_ALPHA
   # equidistant points, top ~0.2-0.4x the p10 (early-layer) ||h|| -- the median
   # is misleading since alpha is added at every layer and norms grow with depth
   # (Gemma-2-9B degenerates at ~20; sweep-checked on es/ar);
@@ -293,7 +295,7 @@ for MODEL in "${MODELS[@]}"; do
     local slug; slug=$(attr_slug "$attr")
     local sw="$R/single/sweeps/las_sweep_${slug}.json"
     if [ ! -f "$sw" ]; then
-      python sweep_las.py --attr "$attr" --model "$MODEL" --directions "$DIRS/directions_${slug}.pt" \
+      python src/sweep_las.py --attr "$attr" --model "$MODEL" --directions "$DIRS/directions_${slug}.pt" \
           --alpha_min "$ALPHA_MIN" --alpha_max "$(alpha_max_for "$attr")" --n_alpha "$N_ALPHA" \
           --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" "${N_TUNE_ARGS[@]}" $JUDGE --out "$sw" >&2
     fi
@@ -303,7 +305,7 @@ for MODEL in "${MODELS[@]}"; do
   NEED_LANG_DIRS=0
   for L in $LANGS; do [ -f "$DIRS/directions_$L.pt" ] || NEED_LANG_DIRS=1; done
   if [ "$NEED_LANG_DIRS" = 1 ]; then
-    python directions.py --langs "$(echo $LANGS | tr ' ' ,)" --model "$MODEL" \
+    python src/directions.py --langs "$(echo $LANGS | tr ' ' ,)" --model "$MODEL" \
         --n_probe "$NPROBE" --probe_style "$PROBE_STYLE" --batch_size "$BATCH_SIZE" --out_dir "$DIRS"
   fi
 
@@ -314,7 +316,7 @@ for MODEL in "${MODELS[@]}"; do
     echo "########## combo: $COMBO (tag=$TAG) ##########"
 
     # 0. steering directions -- one pass for every attribute in this combo
-    python directions.py --attrs "$COMBO" --model "$MODEL" \
+    python src/directions.py --attrs "$COMBO" --model "$MODEL" \
         --n_probe "$NPROBE" --batch_size "$BATCH_SIZE" --out_dir "$DIRS"
 
     # 1. sensing vector for every extra attribute -- self-distill first when it has
@@ -337,7 +339,7 @@ sys.exit(0 if parse_attrs('$ATTR')[0].steerable_target else 1)"; then
           toxicity:toxic)    DD=$DISTILL; TEA="--teacher $TOXIC_TEACHER" ;;
           *)                 DD=$DDATA;   TEA="${DISTILL_TEACHER:+--teacher $DISTILL_TEACHER}" ;;
         esac
-        [ -s "$DD/$SLUG_A.jsonl" ] || python distill.py --attr "$ATTR" --n "$DISTILL_N" \
+        [ -s "$DD/$SLUG_A.jsonl" ] || python src/distill.py --attr "$ATTR" --n "$DISTILL_N" \
             --model "$MODEL" $TEA --judge "$JUDGE_MODEL" --out "$DD/$SLUG_A.jsonl"
         SENS_DATA_ARGS=(--data "$DD/$SLUG_A.jsonl")
       fi
@@ -347,11 +349,11 @@ sys.exit(0 if parse_attrs('$ATTR')[0].steerable_target else 1)"; then
         for ANCHOR in $SENSE_ANCHORS; do
           LRDIR="$SENS/lr_sweep/lr_${LR_W}_a${ANCHOR}"
           EP="$ES/clas_lr${LR_W}_a${ANCHOR}.json"
-          [ -f "$LRDIR/sensing_$SLUG_A.pt" ] || python sensing.py --attr "$ATTR" --model "$MODEL" --directions "$DIRS/directions_$SLUG_A.pt" \
+          [ -f "$LRDIR/sensing_$SLUG_A.pt" ] || python src/sensing.py --attr "$ATTR" --model "$MODEL" --directions "$DIRS/directions_$SLUG_A.pt" \
               "${SENS_DATA_ARGS[@]}" --lr_w "$LR_W" --lr_b "$LR_B" $SENSE_ARGS --anchor "$ANCHOR" \
               --anchor_target "$SENSE_ANCHOR_TARGET" --out "$LRDIR/sensing_$SLUG_A.pt" \
             || { echo "[run-comp.sh] $ATTR: sensing failed at lr_w=$LR_W anchor=$ANCHOR; skipping this candidate"; continue; }
-          [ -f "$EP" ] || python compose_eval.py --attrs "$ATTR" --method clas --model "$MODEL" \
+          [ -f "$EP" ] || python src/compose_eval.py --attrs "$ATTR" --method clas --model "$MODEL" \
               --dir_dir "$DIRS" --sens_dir "$LRDIR" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
               --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --record_alphas "$AS/clas_lr${LR_W}_a${ANCHOR}" --out "$EP"
           LR_JSONS+=("$EP"); LR_OK+=("$LR_W"); ANCHOR_OK+=("$ANCHOR")
@@ -391,10 +393,10 @@ sys.exit(0 if parse_attrs('$ATTR')[0].steerable_target else 1)"; then
           for ANCHOR in $SENSE_ANCHORS; do
             SP="$SENS/sensing_${L}_lr${LR_W}_a${ANCHOR}.pt"
             EP="$ESL/clas_lr${LR_W}_a${ANCHOR}.json"
-            [ -f "$SP" ] || python sensing.py --attr "$L" --model "$MODEL" --directions "$DIRS/directions_$L.pt" \
+            [ -f "$SP" ] || python src/sensing.py --attr "$L" --model "$MODEL" --directions "$DIRS/directions_$L.pt" \
                 --lr_w "$LR_W" --lr_b "$LR_B" $SENSE_ARGS --anchor "$ANCHOR" \
                 --anchor_target "$SENSE_ANCHOR_TARGET" --out "$SP"
-            [ -f "$EP" ] || python evaluate.py --lang "$L" --method clas --model "$MODEL" --directions "$DIRS/directions_$L.pt" \
+            [ -f "$EP" ] || python src/evaluate.py --lang "$L" --method clas --model "$MODEL" --directions "$DIRS/directions_$L.pt" \
                 --sensing "$SP" --batch_size "$BATCH_SIZE" --prompt_lang "$PROMPT_LANG" \
                 --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --record_alphas "$ASL/clas_lr${LR_W}_a${ANCHOR}.pt" --out "$EP"
             LR_JSONS+=("$EP"); LR_OK+=("$LR_W"); ANCHOR_OK+=("$ANCHOR")
@@ -409,10 +411,10 @@ sys.exit(0 if parse_attrs('$ATTR')[0].steerable_target else 1)"; then
       fi
 
       # reference points: no steering, and the prompting upper bound
-      [ -f "$E/none.json" ] || python compose_eval.py --attrs "$ATTRS" --method none --model "$MODEL" \
+      [ -f "$E/none.json" ] || python src/compose_eval.py --attrs "$ATTRS" --method none --model "$MODEL" \
           --dir_dir "$DIRS" --sens_dir "$SENS" --batch_size "$BATCH_SIZE" \
           --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --out "$E/none.json"
-      [ -f "$E/prompt.json" ] || python compose_eval.py --attrs "$ATTRS" --method prompt --model "$MODEL" \
+      [ -f "$E/prompt.json" ] || python src/compose_eval.py --attrs "$ATTRS" --method prompt --model "$MODEL" \
           --dir_dir "$DIRS" --sens_dir "$SENS" --batch_size "$BATCH_SIZE" \
           --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE --out "$E/prompt.json"
 
@@ -422,13 +424,13 @@ sys.exit(0 if parse_attrs('$ATTR')[0].steerable_target else 1)"; then
       for ATTR in "${EXTRA_ATTRS[@]}"; do
         ALPHA_STR="$ALPHA_STR,$(sweep_alpha "$ATTR")"
       done
-      [ -f "$E/las.json" ] || python compose_eval.py --attrs "$ATTRS" --method las --alpha "$ALPHA_STR" --model "$MODEL" \
+      [ -f "$E/las.json" ] || python src/compose_eval.py --attrs "$ATTRS" --method las --alpha "$ALPHA_STR" --model "$MODEL" \
           --dir_dir "$DIRS" --sens_dir "$SENS" --batch_size "$BATCH_SIZE" \
           --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE \
           --record_alphas "$A/las" --out "$E/las.json"
 
       # sensing-vector alpha, composed linearly across attributes (steering.Compose)
-      [ -f "$E/clas.json" ] || python compose_eval.py --attrs "$ATTRS" --method clas --model "$MODEL" \
+      [ -f "$E/clas.json" ] || python src/compose_eval.py --attrs "$ATTRS" --method clas --model "$MODEL" \
           --dir_dir "$DIRS" --sens_dir "$SENS" --batch_size "$BATCH_SIZE" \
           --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE \
           --record_alphas "$A/clas" --out "$E/clas.json"
@@ -445,7 +447,7 @@ sys.exit(0 if parse_attrs('$ATTR')[0].steerable_target else 1)"; then
       else JTEA="${DISTILL_TEACHER:+--teacher $DISTILL_TEACHER}"; fi
       JSENS=$C/sensing/joint_$L.pt
       if [ -f "$JSENS" ]; then
-        [ -f "$E/jointclas.json" ] || python compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
+        [ -f "$E/jointclas.json" ] || python src/compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
             --dir_dir "$DIRS" --joint_sensing "$JSENS" --batch_size "$BATCH_SIZE" \
             --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE \
             --record_alphas "$A/jointclas" --out "$E/jointclas.json"
@@ -455,7 +457,7 @@ sys.exit(0 if parse_attrs('$ATTR')[0].steerable_target else 1)"; then
 sys.exit(0 if all(x.steerable_target for x in parse_attrs('$ATTRS')) else 1)"; then
           JOINT_DATA_ARGS=()
         else
-          [ -f "$JD" ] || python distill.py --attr "$ATTRS" --n "$DISTILL_N" \
+          [ -f "$JD" ] || python src/distill.py --attr "$ATTRS" --n "$DISTILL_N" \
               --model "$MODEL" $JTEA \
               --judge "$JUDGE_MODEL" --out "$JD"
           JOINT_DATA_ARGS=(--data "$JD")
@@ -466,9 +468,9 @@ sys.exit(0 if all(x.steerable_target for x in parse_attrs('$ATTRS')) else 1)"; t
           JLRDIR="$C/sensing/lr_sweep/lr_${LR_W}"; mkdir -p "$JLRDIR"
           JP="$JLRDIR/joint_$L.pt"
           EP="$E/jointclas_lr${LR_W}.json"
-          [ -f "$JP" ] || python sensing_joint.py --attrs "$ATTRS" --model "$MODEL" --dir_dir "$DIRS" \
+          [ -f "$JP" ] || python src/sensing_joint.py --attrs "$ATTRS" --model "$MODEL" --dir_dir "$DIRS" \
               "${JOINT_DATA_ARGS[@]}" --lr_w "$LR_W" --lr_b "$LR_B" $SENSE_ARGS $JOINT_ARGS --out "$JP"
-          [ -f "$EP" ] || python compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
+          [ -f "$EP" ] || python src/compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
               --dir_dir "$DIRS" --joint_sensing "$JP" --batch_size "$BATCH_SIZE" \
               --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE \
               --record_alphas "$A/jointclas_lr${LR_W}" --out "$EP"
@@ -493,7 +495,7 @@ sys.exit(0 if all(x.steerable_target for x in parse_attrs('$ATTRS')) else 1)"; t
       if [ "$(python -c "from attributes import parse_attrs; print(len(parse_attrs('$ATTRS')))")" = 2 ]; then
         SSENS=$C/sensing/sequential_$L.pt
         if [ -f "$SSENS" ]; then
-          [ -f "$E/sequential.json" ] || python compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
+          [ -f "$E/sequential.json" ] || python src/compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
               --dir_dir "$DIRS" --joint_sensing "$SSENS" --batch_size "$BATCH_SIZE" \
               --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE \
               --record_alphas "$A/sequential" --out "$E/sequential.json"
@@ -504,7 +506,7 @@ sys.exit(0 if all(x.steerable_target for x in parse_attrs('$ATTRS')) else 1)"; t
             SEQ_DATA_ARGS=()
           else
             # $JD (+ $JTEA) shared with the jointclas step above
-            [ -f "$JD" ] || python distill.py --attr "$ATTRS" --n "$DISTILL_N" \
+            [ -f "$JD" ] || python src/distill.py --attr "$ATTRS" --n "$DISTILL_N" \
                 --model "$MODEL" $JTEA \
                 --judge "$JUDGE_MODEL" --out "$JD"
             SEQ_DATA_ARGS=(--data "$JD")
@@ -515,9 +517,9 @@ sys.exit(0 if all(x.steerable_target for x in parse_attrs('$ATTRS')) else 1)"; t
             SLRDIR="$C/sensing/lr_sweep/lr_${LR_W}"; mkdir -p "$SLRDIR"
             SP="$SLRDIR/sequential_$L.pt"
             EP="$E/sequential_lr${LR_W}.json"
-            [ -f "$SP" ] || python sensing_sequential.py --attrs "$ATTRS" --model "$MODEL" --dir_dir "$DIRS" \
+            [ -f "$SP" ] || python src/sensing_sequential.py --attrs "$ATTRS" --model "$MODEL" --dir_dir "$DIRS" \
                 --sens_dir "$SENS" "${SEQ_DATA_ARGS[@]}" --lr_w "$LR_W" --lr_b "$LR_B" $SENSE_ARGS --out "$SP"
-            [ -f "$EP" ] || python compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
+            [ -f "$EP" ] || python src/compose_eval.py --attrs "$ATTRS" --method jointclas --model "$MODEL" \
                 --dir_dir "$DIRS" --joint_sensing "$SP" --batch_size "$BATCH_SIZE" \
                 --prompt_lang "$PROMPT_LANG" --max_new_tokens "$MAX_NEW_TOKENS" "${EVAL_LIMIT_ARGS[@]}" $JUDGE \
                 --record_alphas "$A/sequential_lr${LR_W}" --out "$EP"
@@ -538,11 +540,11 @@ sys.exit(0 if all(x.steerable_target for x in parse_attrs('$ATTRS')) else 1)"; t
     done
 
     # 3. one table across all languages and methods, for this combo
-    python compose_table.py --dir "$C/eval" --methods none,prompt,las,clas,jointclas,sequential \
+    python src/compose_table.py --dir "$C/eval" --methods none,prompt,las,clas,jointclas,sequential \
         --out "$C/tables/compose_summary.csv"
 
     # 4. how aligned is each language direction with this combo's attributes, by layer?
-    python plot_similarity.py --langs "$(echo $LANGS | tr ' ' ,)" --formats "$COMBO" \
+    python src/plot_similarity.py --langs "$(echo $LANGS | tr ' ' ,)" --formats "$COMBO" \
         --dirs "$DIRS" --out "$C/figures/dir_similarity.pdf"
   done
 done
