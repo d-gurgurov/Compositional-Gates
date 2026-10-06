@@ -1,5 +1,7 @@
 #!/bin/bash
 set -euo pipefail
+export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 
 # K-Steering baseline over the same LANGS x COMBOS matrix run-comp.sh already
 # evaluated with LAS/CLAS: for each combo, sweep_ksteer.py picks alpha by HM
@@ -51,11 +53,11 @@ for COMBO in "${COMBOS[@]}"; do
     E=$C/eval/$L
     mkdir -p "$E"
     SWJ="$SW/ksteer_${L}.json"
-    [ -f "$SWJ" ] || python sweep_ksteer.py --attrs "$ATTRS" --model "$MODEL" --n_probe "$N_PROBE" \
+    [ -f "$SWJ" ] || python src/sweep_ksteer.py --attrs "$ATTRS" --model "$MODEL" --n_probe "$N_PROBE" \
         --alpha_min "$ALPHA_MIN" --alpha_max "$ALPHA_MAX" --n_alpha "$N_ALPHA" --n_tune "$N_TUNE" \
         --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" --judge "$JUDGE_MODEL" --out "$SWJ"
     BEST=$(python -c "import json;print(json.load(open('$SWJ'))['best']['alpha'])")
-    [ -f "$E/k-steer.json" ] || python k_steer.py --attrs "$ATTRS" --model "$MODEL" --alpha "$BEST" \
+    [ -f "$E/k-steer.json" ] || python src/k_steer.py --attrs "$ATTRS" --model "$MODEL" --alpha "$BEST" \
         --n_probe "$N_PROBE" --prompt_lang "$PROMPT_LANG" --batch_size "$BATCH_SIZE" --max_new_tokens "$MAX_NEW_TOKENS" \
         --judge "$JUDGE_MODEL" --out "$E/k-steer.json"
     echo "===== $COMBO / $L done: alpha=$BEST ====="
