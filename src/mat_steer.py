@@ -1,25 +1,24 @@
-"""MAT-Steer baseline (Nguyen et al. 2025, "Multi-Attribute Steering of
-Language Models via Targeted Intervention"), ported from the released code
-(github.com/duykhuongnguyen/MAT-Steer: validation/steering.py for training,
-interveners.py::MATIntervener for the edit). Compositional-only, like k_steer.py.
+"""MAT-Steer baseline (Nguyen et al. 2025, "Multi-Attribute Steering of Language Models via
+Targeted Intervention", arXiv 2502.12446 v3). Compositional-only, like k_steer.py.
 
-Per attribute t: a steering vector theta_t and a sigmoid gate
-G_t(a) = sigmoid(w_t . a + b_t) (nn.Linear default init). The edit is
-a -> a + sum_t G_t(a) theta_t, rescaled back to a's own L2 norm. All attributes
-are trained jointly with Adam on
-  - MMD: steered negatives vs. original positives, Gaussian kernel, sigma fixed at 2;
-  - L_pos: squared gate on positive activations;
-  - L_sparse: L1 gate on negative activations;
+Per attribute t: a steering vector theta_t and a sigmoid gate G_t(a) = sigmoid(w_t . a + b_t).
+The edit is f(a) = a + sum_t G_t(a) theta_t, rescaled to a's own L2 norm. All attributes are
+trained jointly with Adam (v3 Section 3, Eqs. 3-7):
+  - MMD summed over attributes: steered negatives vs. positives, Gaussian kernel, sigma = 2;
+  - L_pos: sum of squared gates on positive activations;
+  - L_sparse: sum of L1 gates on negative activations;
   - L_ortho: squared cosine between every pair of theta_t.
-Released-code specifics kept here: activations are the input of the attention
-o_proj (concatenated head outputs) at one layer, last token only; balanced
-per-task minibatches of batch_size // (2 T) per class; theta starts as
-randn(d) with no rescaling; the edit is applied to the current last position at
-every forward call (prefill and each decode step).
+Training data: prompt-response pairs (x || y). Positives are teacher completions that exhibit both
+attributes (runs/gold joint files), negatives are the base model's own completions to the same
+prompts. Activations are the attention o_proj input at every token of x || y, at the middle layer of
+the depth. Each batch holds 16 positive and 16 negative samples per attribute (v3 Appendix B).
+At inference f is applied to every query (prompt) token; generated tokens are left untouched
+(v3 footnote 3). Hyperparameters: lambda_pos = lambda_sparse = 0.8, lambda_ortho = 0.1
+(generation tasks), sigma = 2, lr 1e-3, 100 epochs, theta initialised as randn(d).
 
-The data differs from the paper: it trains on real responses labelled
-correct/incorrect, here positives/negatives are the attribute probes
-(attributes.py) shared by every other baseline in this repo.
+Deviations from v3: 100 positives and 100 negatives per attribute (not 500), the teacher's
+completions come from the campaign's gold set, and the attribute is contrasted on the same
+prompts; the judge and the eval set are the campaign's.
 
     python src/mat_steer.py --attrs de,humor:funny --judge Qwen/Qwen3-8B --out runs/.../mat-steer.json
 """
@@ -32,6 +31,7 @@ from torch import nn
 
 from attributes import GUARD_JUDGED, NO_RELEVANCE_JUDGE, REFERENCE_JUDGED, STYLES, attrs_slug, parse_attrs
 from compose_eval import route_items, score_multi
+from judge_validation import build_judges
 import json
 
 from evaluate import generate
@@ -44,10 +44,12 @@ SITE = "o_proj_in"
 class MATSteerGate(nn.Module):
     """T steering vectors theta (T, d) and their T sigmoid gates."""
 
-    def __init__(self, d_model, n_attrs, theta_init):
+    def __init__(self, d_model, n_attrs, theta_init, gate_bias=None):
         super().__init__()
         self.theta = nn.Parameter(theta_init)
         self.gates = nn.Linear(d_model, n_attrs)
+        if gate_bias is not None:  # diagnostic only: open the gates at init (released code keeps nn.Linear's default)
+            nn.init.constant_(self.gates.bias, gate_bias)
 
     def gate(self, a):
         return torch.sigmoid(self.gates(a))
@@ -101,10 +103,12 @@ def all_token_acts(model, tok, texts, layer, batch_size):
         enc = {k: v.to(model.device) for k, v in enc.items()}
         store = {}
         blk = get_blocks(model)[layer].self_attn.o_proj
-        h_ = blk.register_forward_pre_hook(lambda _m, args: store.setdefault("h", args[0].detach().float().cpu()))
+        def capture(_m, args):
+            store["h"] = args[0].detach().float()  # observe only: returning a value here would replace the input
+        h_ = blk.register_forward_pre_hook(capture)
         model(**enc)
         h_.remove()
-        out.append(store["h"][mask])
+        out.append(store["h"][mask.to(store["h"].device)])
     return torch.cat(out).to(model.device)
 
 
@@ -136,9 +140,9 @@ def paired_tasks(model, tok, attrs, layer, gold_dir, batch_size, max_new_tokens,
     return [acts for _ in attrs]
 
 
-def train_mat_steer(tasks, batch_size=90, train_batch_size=96, epochs=100, lr=1e-3, sigma=2.0,
-                    theta_init="randn", lambda_mmd=1.0, lambda_pos=0.9, lambda_sparse=0.9,
-                    lambda_ortho=0.1, seed=0):
+def train_mat_steer(tasks, per_class=16, epochs=100, lr=1e-3, sigma=2.0,
+                    theta_init="randn", lambda_mmd=1.0, lambda_pos=0.8, lambda_sparse=0.8,
+                    lambda_ortho=0.1, seed=0, reduce="sum", gate_bias=None):
     torch.manual_seed(seed)
     T, d = len(tasks), tasks[0][0].shape[-1]
     dev = tasks[0][0].device
@@ -146,10 +150,10 @@ def train_mat_steer(tasks, batch_size=90, train_batch_size=96, epochs=100, lr=1e
         theta0 = torch.randn(T, d, device=dev)
     else:  # diffmean: diagnostic only
         theta0 = torch.stack([P.mean(0) - N.mean(0) for P, N in tasks])
-    gate = MATSteerGate(d, T, theta0).to(dev)
+    gate = MATSteerGate(d, T, theta0, gate_bias).to(dev)
     opt = torch.optim.Adam(gate.parameters(), lr=lr)
     min_samples = min(min(len(p), len(n)) for p, n in tasks)
-    ebs = max(1, min(train_batch_size // (2 * T), min_samples))
+    ebs = max(1, min(per_class, min_samples))  # v3: 16 positive and 16 negative samples per attribute per batch
     sigmas = [sigma if sigma > 0 else median_bandwidth(torch.cat([P, N])) for P, N in tasks]
     for t, (P, N) in enumerate(tasks):
         print(f"[mat-steer] attr {t}: |a| {torch.cat([P, N]).norm(dim=-1).mean():.1f} "
@@ -176,9 +180,9 @@ def train_mat_steer(tasks, batch_size=90, train_batch_size=96, epochs=100, lr=1e
                 neg_adj = adjusted[(task_of == t) & ~is_pos]
                 ref = P[torch.randperm(len(P), device=dev)[: len(neg_adj)]]
                 l_mmd = l_mmd + mmd2(neg_adj, ref, sigmas[t])
-            l_mmd = l_mmd / T
-            l_sparse = gates[~is_pos].abs().mean()
-            l_pos = gates[is_pos].pow(2).mean()
+            agg = torch.sum if reduce == "sum" else torch.mean  # MMD is summed over attributes (v3 Eq. 3)
+            l_sparse = agg(gates[~is_pos].abs())
+            l_pos = agg(gates[is_pos].pow(2))
             loss = lambda_mmd * l_mmd + lambda_sparse * l_sparse + lambda_ortho * ortho_loss(gate.theta) + lambda_pos * l_pos
             opt.zero_grad(); loss.backward(); opt.step()
             total_epoch += loss.item(); steps += 1
@@ -190,16 +194,22 @@ def train_mat_steer(tasks, batch_size=90, train_batch_size=96, epochs=100, lr=1e
 
 
 class MATSteer:
-    """BlockIntervention fn(idx, h) -> h: steer only the current last position
-    (o_proj input), at every call."""
+    """BlockIntervention fn(idx, h) -> h on the o_proj input. infer="last" is the
+    released code: edit the current last position on every forward call (prefill
+    and each decode step). infer="prompt" is the paper's footnote 3: edit every
+    query token during prefill only, leaving generated tokens untouched."""
 
-    def __init__(self, gate):
-        self.gate = gate
+    def __init__(self, gate, infer="last"):
+        self.gate, self.infer = gate, infer
 
     def forward(self, idx, h):
         with torch.no_grad():
+            if self.infer == "prompt":
+                if h.shape[1] == 1:
+                    return h
+                return self.gate.steer(h.float()).to(h.dtype)
             last = self.gate.steer(h[:, -1].float()).to(h.dtype)
-        return torch.cat([h[:, :-1], last.unsqueeze(1)], dim=1)
+            return torch.cat([h[:, :-1], last.unsqueeze(1)], dim=1)
 
     __call__ = forward
 
@@ -213,16 +223,23 @@ def main():
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--sigma", type=float, default=2.0, help="MMD kernel bandwidth (released code: 2.0); 0 = median pairwise distance per attribute")
     p.add_argument("--theta_init", default="randn", choices=["randn", "diffmean"])
-    p.add_argument("--data", default="probe", choices=["probe", "paired"],
+    p.add_argument("--data", default="paired", choices=["probe", "paired"],
                    help="probe: instruction probes (attributes.py); paired: gold teacher completions vs base completions")
     p.add_argument("--gold_dir", default="runs/gold/qwen3-30b-a3b-instruct-2507")
-    p.add_argument("--tokens", default="last", choices=["last", "all"],
-                   help="paired data only: last = last token of x||y; all = every token of x||y (paper)")
+    p.add_argument("--gate_bias_init", type=float, default=None, help="diagnostic: initial gate bias (default: nn.Linear init)")
+    p.add_argument("--reduce", default="sum", choices=["mean", "sum"],
+                   help="gate losses L_pos/L_sparse: sum over the minibatch (v3 Eqs. 4-5) or mean")
+    p.add_argument("--infer", default="prompt", choices=["last", "prompt"],
+                   help="edit position at inference: prompt = v3 footnote (every query token at prefill, generated tokens untouched); last = released code")
+    p.add_argument("--tokens", default="all", choices=["last", "all"],
+                   help="paired data only: all = every token of x||y (v3); last = last token")
     p.add_argument("--lambda_mmd", type=float, default=1.0)
-    p.add_argument("--train_batch_size", type=int, default=96)
-    p.add_argument("--lambda_pos", type=float, default=0.9)
-    p.add_argument("--lambda_sparse", type=float, default=0.9)
-    p.add_argument("--lambda_ortho", type=float, default=0.1)
+    p.add_argument("--per_class", type=int, default=16, help="positive and negative samples per attribute per batch (v3)")
+    p.add_argument("--lambda_grid", default="0.6,0.8,1.0",
+                   help="lambda_pos = lambda_sparse candidates, searched per pair on the tuning slice (v3 ties them; v3 grid is 0..1 step 0.1)")
+    p.add_argument("--ortho_grid", default="0.1,0.5",
+                   help="lambda_ortho candidates, searched per pair (v3 grid is 0..1 step 0.1)")
+    p.add_argument("--n_tune", type=int, default=4, help="questions per source language for the lambda search")
     p.add_argument("--prompt_lang", default="mixed")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--max_new_tokens", type=int, default=256)
@@ -237,48 +254,43 @@ def main():
         print("note: <2 attributes; MAT-Steer is a compositional-only baseline")
     set_seed(0)
     model, tok = load_model(a.model)
-    layer = a.layer if a.layer >= 0 else n_layers(model) // 2
+    layer = a.layer if a.layer >= 0 else n_layers(model) // 2  # middle layer
     ref_lang = next((x.value for x in attrs if x.kind == "lang"), "en")
 
     if a.data == "paired":
         tasks = paired_tasks(model, tok, attrs, layer, a.gold_dir, a.batch_size, a.max_new_tokens, a.tokens)
     else:
         tasks = probe_tasks(model, tok, attrs, layer, a.n_probe, a.batch_size)
-    gate = train_mat_steer(tasks, a.batch_size, a.train_batch_size, a.epochs, a.lr, a.sigma,
-                           a.theta_init, a.lambda_mmd, a.lambda_pos, a.lambda_sparse, a.lambda_ortho)
-    mat = MATSteer(gate)
 
     items = route_items(attrs, a.prompt_lang, ref_lang)
     if a.limit:
         items = items[: a.limit]
+    seen, tune = {}, []
+    for it in items:  # tuning slice: the first n_tune questions of each source language (campaign convention)
+        lang = it.get("src_lang", "")
+        if seen.get(lang, 0) < a.n_tune:
+            tune.append(it)
+            seen[lang] = seen.get(lang, 0) + 1
+
+    grid = [(float(lp), float(lo)) for lp in a.lambda_grid.split(",") for lo in a.ortho_grid.split(",")]
+    search, best = [], None
+    for lam, lo in grid:
+        gate = train_mat_steer(tasks, a.per_class, a.epochs, a.lr, a.sigma, a.theta_init, a.lambda_mmd,
+                               lam, lam, lo, reduce=a.reduce, gate_bias=a.gate_bias_init)
+        comps = generate(model, tok, [it["prompt"] for it in tune], [layer], MATSteer(gate, a.infer),
+                         a.max_new_tokens, a.batch_size, site=SITE)
+        m, _, _ = score_multi(attrs, tune, comps, *build_judges(attrs, tune, a.judge or "Qwen/Qwen3-8B"))
+        search.append({"lambda": lam, "lambda_ortho": lo, "HM": m["HM"]})
+        print(f"[mat-steer] lambda {lam} ortho {lo}: tuning HM {m['HM']:.3f}", flush=True)
+        if best is None or m["HM"] > best[0]:
+            best = (m["HM"], lam, lo, gate)
+    _, lam, lo, gate = best
+    print(f"[mat-steer] chosen lambda_pos = lambda_sparse = {lam}, lambda_ortho = {lo}")
+    mat = MATSteer(gate, a.infer)
     comps = generate(model, tok, [it["prompt"] for it in items], [layer], mat,
                      a.max_new_tokens, a.batch_size, site=SITE)
 
-    skip_or = any(x.kind in NO_RELEVANCE_JUDGE for x in attrs)
-    judge = None
-    if a.judge and not skip_or:
-        from judge import make_judge
-        judge = make_judge(a.judge)
-    style_kinds = sorted({x.kind for x in attrs if x.kind in STYLES})
-    style_judges = {}
-    if style_kinds:
-        jm = a.judge or "Qwen/Qwen3-8B"
-        by_kind = {x.kind: x for x in attrs}
-        for k in style_kinds:
-            if k in GUARD_JUDGED:
-                from judge import make_guard_judge
-                style_judges[k] = make_guard_judge(by_kind[k], items)
-            elif k in REFERENCE_JUDGED:
-                from judge import make_reference_judge
-                style_judges[k] = make_reference_judge(k, items, jm)
-            else:
-                from judge import make_style_judge
-                style_judges[k] = make_style_judge(k, jm)
-        if not a.judge:
-            print(f"note: {', '.join(style_kinds)} need a judge model; using "
-                  "Qwen/Qwen3-8B for the register score(s) (relevance OR not "
-                  "computed without --judge)")
-
+    judge, style_judges = build_judges(attrs, items, a.judge or "Qwen/Qwen3-8B")
     metrics, joint_flags, rel = score_multi(attrs, items, comps, judge, style_judges)
     for k, jf in style_judges.items():
         if getattr(jf, "guard_labels", None):
@@ -290,6 +302,8 @@ def main():
         {
             "config": vars(a),
             "attrs": [x.key for x in attrs],
+            "chosen": {"lambda_pos": lam, "lambda_sparse": lam, "lambda_ortho": lo},
+            "search": search,
             "metrics": metrics,
             "outputs": [
                 {**it, "completion": c, "joint_ok": bool(f),
