@@ -1,10 +1,12 @@
 """Does steering hurt general knowledge/reasoning? Accuracy on MMLU, ARC-Easy,
 ARC-Challenge and Winogrande (validation splits) under five conditions -- no
 steering, CAA-single/CLAS-single (one attribute alone, averaged over
---attrs), and CAA-composed/CLAS-composed (a language+behaviour pair,
-independently tuned then composed via steering.Compose, averaged over
---pairs) -- all reusing whatever directions/sensing vectors/swept alphas
-run.sh and run-comp.sh already produced, no retraining.
+--attrs), and CAA-composed/CLAS-composed (an N-attribute combo -- a
+language+behaviour pair, or a language+style+safety triple -- independently
+tuned then composed via steering.Compose, averaged over --pairs, each spec a
+comma-joined list of however many attributes) -- all reusing whatever
+directions/sensing vectors/swept alphas run.sh and run-comp.sh already
+produced, no retraining.
 
 0-shot multiple choice, scored by comparing the logits of the answer letters
 at the next-token position (single forward pass per batch, no generation
@@ -311,6 +313,14 @@ def best_alpha(run_dir, slug):
     return json.load(open(f"{run_dir}/single/sweeps/las_sweep_{slug}.json"))["best"]["alpha"]
 
 
+def combo_phrase(k):
+    """Caption wording for a --pairs spec of k attributes -- k is whatever
+    --pairs actually contains (2 for the project's usual language+behaviour
+    pairs, 3 for the language+style+safety triples), not hardcoded."""
+    return {2: "(language, behaviour) pairs", 3: "(language, style, safety) triples"}.get(
+        k, f"{k}-way attribute combinations")
+
+
 def evaluate_benchmark(bench, items, model, tok, layers, a, dir_dir, sens_dir):
     """Runs baseline + every --attrs (single) + every --pairs (composed)
     condition over one benchmark's items. -> (rows, summary_dict, n_attrs,
@@ -369,20 +379,21 @@ def evaluate_benchmark(bench, items, model, tok, layers, a, dir_dir, sens_dir):
         n_attrs += 1
 
     n_pairs = 0
+    combo_size = 0
     for spec in a.pairs:
         try:
-            lang_attr, beh_attr = parse_attrs(spec)
+            combo_attrs = parse_attrs(spec)
         except (ValueError, SystemExit) as e:
             print(f"skip {spec}: {e}"); continue
         try:
-            alpha_lang, alpha_beh = best_alpha(a.run_dir, lang_attr.slug), best_alpha(a.run_dir, beh_attr.slug)
+            alphas = [best_alpha(a.run_dir, at.slug) for at in combo_attrs]
         except (FileNotFoundError, SystemExit) as e:
             print(f"skip {spec}: {e}"); continue
 
         for method, cond in (("las", "CAA-composed"), ("clas", "CLAS-composed")):
             try:
-                fn = build_compose([lang_attr, beh_attr], method, layers, model.device,
-                                   alphas=[alpha_lang, alpha_beh], dir_dir=dir_dir, sens_dir=sens_dir)
+                fn = build_compose(combo_attrs, method, layers, model.device,
+                                   alphas=alphas, dir_dir=dir_dir, sens_dir=sens_dir)
                 preds = mc_predict(model, tok, items, layers, fn=fn, batch_size=a.batch_size)
             except (FileNotFoundError, SystemExit) as e:
                 print(f"skip {spec} {cond}: {e}"); continue
@@ -390,13 +401,14 @@ def evaluate_benchmark(bench, items, model, tok, layers, a, dir_dir, sens_dir):
             print(f"[{BENCH_LABEL[bench]}]   {spec:24} {cond:14}: Average={acc['Average']:.3f}")
             add_rows(cond, spec, acc, n, base_acc)
         n_pairs += 1
+        combo_size = max(combo_size, len(combo_attrs))
 
     summary = {"none": {k: base_acc[k] for k in report_keys if k in base_acc}}
     for cond in CONDITIONS:
         if cond == "none":
             continue
         summary[cond] = {k: sum(vs) / len(vs) for k, vs in per_cond_scores[cond].items()}
-    return rows, summary, n_attrs, n_pairs
+    return rows, summary, n_attrs, n_pairs, combo_size
 
 
 def mmlu_table(summary, meta, out):
@@ -423,7 +435,7 @@ def mmlu_table(summary, meta, out):
         "), by category, under each steering condition (best checkpoint/alpha everywhere). "
         "CAA/CLAS (single) average over " + str(meta["n_attrs"]) + " single attributes, each "
         "at its own swept setting; CAA/CLAS (composed) average over " + str(meta["n_pairs"]) +
-        " (language, behaviour) pairs, each independently tuned then composed.}",
+        " " + combo_phrase(meta["combo_size"]) + ", each independently tuned then composed.}",
         "\\label{tab:knowledge-retention-mmlu}", "\\end{table}",
     ]
     text = "\n".join(lines) + "\n"
@@ -458,13 +470,14 @@ def combined_table(all_summaries, meta, benches, out):
         lines.append(pre + f"{cond_tex(key)} & " + " & ".join(cells) + " \\\\")
     n_attrs = next((meta[b]["n_attrs"] for b in benches if meta[b]["n_attrs"]), 0)
     n_pairs = next((meta[b]["n_pairs"] for b in benches if meta[b]["n_pairs"]), 0)
+    combo_size = next((meta[b]["combo_size"] for b in benches if meta[b]["n_pairs"]), 2)
     lines += [
         "\\bottomrule", "\\end{tabular}}",
         "\\caption{Knowledge/reasoning retention: accuracy (\\%) on each benchmark's "
         "validation split under every steering condition (best checkpoint/alpha "
         "everywhere). CAA/CLAS (single) average over " + str(n_attrs) + " single "
-        "attributes; CAA/CLAS (composed) average over " + str(n_pairs) + " (language, "
-        "behaviour) pairs, each independently tuned then composed. Average is the "
+        "attributes; CAA/CLAS (composed) average over " + str(n_pairs) + " " +
+        combo_phrase(combo_size) + ", each independently tuned then composed. Average is the "
         "unweighted mean over the " + str(len(benches)) + " benchmark columns. See "
         "Table~\\ref{tab:knowledge-retention-mmlu} for MMLU's own per-category breakdown.}",
         "\\label{tab:knowledge-retention}", "\\end{table}",
@@ -499,8 +512,10 @@ def main():
                    help="comma-separated subset of " + ",".join(DEFAULT_BENCHMARKS))
     p.add_argument("--attrs", default=DEFAULT_ATTRS, help="single attributes for CAA-single/CLAS-single")
     p.add_argument("--pairs", nargs="+", default=list(DEFAULT_PAIRS),
-                   help="(language, behaviour) pairs for CAA-composed/CLAS-composed, "
-                        "e.g. --pairs de,cot:present ja,humor:funny (separate shell words)")
+                   help="attribute combos for CAA-composed/CLAS-composed -- each a comma-joined "
+                        "spec of 2+ attributes (a (language, behaviour) pair, or a "
+                        "language+style+safety triple), e.g. --pairs de,cot:present "
+                        "ja,humor:funny de,cot:present,jailbreak:present (separate shell words)")
     p.add_argument("--model", default=MODEL)
     p.add_argument("--run_dir", default="runs/llama-3.1-8b-instruct")
     p.add_argument("--split", default="validation", choices=["validation", "test"],
@@ -528,11 +543,11 @@ def main():
         items = BENCHMARKS[bench](a.split, a.n, a.seed)
         print(f"[{BENCH_LABEL[bench]}] {len(items)} questions" +
               (f" sampled (seed={a.seed})" if a.n > 0 else " (whole split)"))
-        rows, summary, n_attrs, n_pairs = evaluate_benchmark(
+        rows, summary, n_attrs, n_pairs, combo_size = evaluate_benchmark(
             bench, items, model, tok, layers, a, dir_dir, sens_dir)
         all_rows += rows
         all_summaries[bench] = summary
-        meta[bench] = {"n": len(items), "n_attrs": n_attrs, "n_pairs": n_pairs}
+        meta[bench] = {"n": len(items), "n_attrs": n_attrs, "n_pairs": n_pairs, "combo_size": combo_size}
 
     os.makedirs(out, exist_ok=True)
     path = f"{out}/knowledge_scores.csv"
