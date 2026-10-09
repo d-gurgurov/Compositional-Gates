@@ -3,12 +3,17 @@ set -euo pipefail
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
 
-# ORBIT baseline for one model over every behaviour and trained language (the composition
-# pairs of run-comp.sh). Per pair: global plane (mean b1), gated boost calibrated on the tuning
-# slice, plus rotation-only and constant boosts. Outputs: runs/<model>/compose/<behaviour>/orbit/
-# <language>.json. Pairs with an existing output are skipped, so a job cut short by its time limit
-# can be resubmitted. Usage:
+# ORBIT baseline for one model over every behaviour (or BEHAVS-style comma-joined
+# multi-attribute combo, e.g. "cot:present,jailbreak:present" for the triples
+# campaign) and trained language. Per combo: global plane (mean b1), gated boost
+# calibrated on the tuning slice, plus rotation-only and constant boosts. Outputs:
+# runs/<model>/compose/<combo-slug>/orbit/<language>.json, <combo-slug> being
+# attrs_slug() of the combo (e.g. "cot_present+jailbreak_present" for a triple),
+# matching run-comp.sh's TAG convention so a triple never collides with its pair's
+# directory. Combos with an existing output are skipped, so a job cut short by its
+# time limit can be resubmitted. Usage:
 #   MODEL=meta-llama/Llama-3.1-8B-Instruct ./run-orbit.sh
+#   MODEL=... BEHAVS="cot:present,jailbreak:present cot:present,truthfulness:truthful" ./run-orbit.sh
 
 MODEL="${MODEL:?set MODEL to a Hugging Face model id}"
 LANGS="${LANGS:-ru ja de it ko es ar pl en}"
@@ -18,7 +23,7 @@ FIXED_ALPHAS="${FIXED_ALPHAS:-0.1,1.0}"
 
 SLUG=$(python -c "from utils import model_slug; print(model_slug('$MODEL'))")
 for BEHAV in $BEHAVS; do
-  SLUG_C=$(python -c "from attributes import parse_attrs; print(parse_attrs('$BEHAV')[0].slug)")
+  SLUG_C=$(python -c "from attributes import attrs_slug, parse_attrs; print(attrs_slug(parse_attrs('$BEHAV')))")
   OUT_DIR=runs/$SLUG/compose/$SLUG_C/orbit
   mkdir -p "$OUT_DIR"
   for L in $LANGS; do
