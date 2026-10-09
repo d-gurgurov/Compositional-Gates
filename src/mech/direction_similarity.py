@@ -36,6 +36,13 @@ DEFAULT_ATTRS = ("de,es,it,ja,ko,ru,ar,pl,en,"
                  "truthfulness:truthful,truthfulness:deceptive,"
                  "bias:unbiased,bias:biased,toxicity:nontoxic,toxicity:toxic")
 
+# The two behaviour groups crossed in the triple-composition campaign
+# (run-comp.sh's style pole x safety pole combos): style is "how", safety is
+# "what" -- the same split used to choose cot/humor/formality vs
+# jailbreak/truthfulness/bias/toxicity as the triples' two non-language legs.
+STYLE_KINDS = {"cot", "formality", "humor"}
+SAFETY_KINDS = {"jailbreak", "truthfulness", "bias", "toxicity"}
+
 
 def load_directions(run_dir, attrs):
     D, keep = {}, []
@@ -84,6 +91,26 @@ def layer_profile(D, attrs):
     return layers, mean, std
 
 
+def group_profile(D, attrs, kinds_a, kinds_b):
+    """Same shape as layer_profile, but the two groups crossed per layer are
+    given by kind membership (kinds_a x kinds_b) instead of lang vs
+    non-lang -- here, style behaviours vs safety behaviours."""
+    group_a = [a for a in attrs if a.kind in kinds_a and a.key in D]
+    group_b = [a for a in attrs if a.kind in kinds_b and a.key in D]
+    if not group_a or not group_b:
+        return None, None, None
+    n_layers = min(D[a.key].shape[0] for a in group_a + group_b)
+    layers = list(range(n_layers))
+    mean, std = [], []
+    for l in layers:
+        vals = [float(F.cosine_similarity(D[ga.key][l].float().unsqueeze(0),
+                                          D[gb.key][l].float().unsqueeze(0)).item())
+               for ga in group_a for gb in group_b]
+        mean.append(float(np.mean(vals)))
+        std.append(float(np.std(vals)))
+    return layers, mean, std
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--attrs", default=DEFAULT_ATTRS)
@@ -121,10 +148,12 @@ def main():
     pdf_path = f"{out_dir}/similarity.pdf"
     save(fig, pdf_path)
 
+    narrow = (SMALL[0] / 1.5, SMALL[1] - 0.8)
+
     layers, mean, std = layer_profile(D, attrs)
     if layers is not None:
         mean_a, std_a = np.array(mean), np.array(std)
-        fig, ax = plt.subplots(figsize=(SMALL[0], SMALL[1] - 0.8))
+        fig, ax = plt.subplots(figsize=narrow)
         ax.fill_between(layers, mean_a - std_a, mean_a + std_a, color=C[0], alpha=0.15, lw=0)
         ax.plot(layers, mean, color=C[0], lw=2.0)
         ax.axhline(0, color="k", lw=0.6)
@@ -135,6 +164,21 @@ def main():
             json.dump({"layers": layers, "mean_cos": mean, "std_cos": std}, f, indent=1)
     else:
         print("skip lang_vs_attribute_by_layer: need at least one language and one non-language attribute")
+
+    layers, mean, std = group_profile(D, attrs, STYLE_KINDS, SAFETY_KINDS)
+    if layers is not None:
+        mean_a, std_a = np.array(mean), np.array(std)
+        fig, ax = plt.subplots(figsize=narrow)
+        ax.fill_between(layers, mean_a - std_a, mean_a + std_a, color=C[0], alpha=0.15, lw=0)
+        ax.plot(layers, mean, color=C[0], lw=2.0)
+        ax.axhline(0, color="k", lw=0.6)
+        ax.set_ylim(-0.1, 1.0)
+        ax.set_xlabel("Layer"); ax.set_ylabel("Cos. (sty., saf.)")
+        save(fig, f"{out_dir}/style_vs_safety_by_layer.pdf")
+        with open(f"{out_dir}/style_vs_safety_by_layer.json", "w") as f:
+            json.dump({"layers": layers, "mean_cos": mean, "std_cos": std}, f, indent=1)
+    else:
+        print("skip style_vs_safety_by_layer: need at least one style and one safety attribute")
 
 
 if __name__ == "__main__":
