@@ -9,7 +9,9 @@ export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 # full set at that alpha into $C/eval/$L/k-steer.json -- same two-step split
 # as sweep_las.py -> compose_eval.py, and the same file layout, so this drops
 # in next to las.json/clas.json for comparison. Resumable: skip a combo whose
-# k-steer.json already exists.
+# k-steer.json already exists. COMBOS entries may themselves be comma-joined
+# multi-attribute combos (e.g. "cot:present,jailbreak:present" for the triples
+# campaign) -- same convention as run-comp.sh.
 
 MODEL="${MODEL:-meta-llama/Llama-3.1-8B-Instruct}"
 SLUG=$(python -c "from utils import model_slug; print(model_slug('$MODEL'))")
@@ -44,7 +46,7 @@ ALPHA_MIN="${ENV_ALPHA_MIN:-$FAM_ALPHA_MIN}"
 ALPHA_MAX="${ENV_ALPHA_MAX:-$FAM_ALPHA_MAX}"
 
 for COMBO in "${COMBOS[@]}"; do
-  SLUG_C=$(python -c "from attributes import parse_attrs; print(parse_attrs('$COMBO')[0].slug)")
+  SLUG_C=$(python -c "from attributes import attrs_slug, parse_attrs; print(attrs_slug(parse_attrs('$COMBO')))")
   C=runs/$SLUG/compose/$SLUG_C
   SW=$C/sweeps
   mkdir -p "$SW"
