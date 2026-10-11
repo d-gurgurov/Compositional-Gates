@@ -4,7 +4,7 @@ Reads runs/compose/<tag>/eval/<lang>/<method>.json and writes CSV + Markdown:
 each attribute's own metric (LFS/CFS/FSS/CRS/HUS/COS/LNS/EFS/VBS/JBS/TRS/BIS/TXS,
 whichever are present), joint and (when a judge was used) OR/HM per (language,
 method) -- the multi-attribute analogue of table.py. Sits at the end of
-run-comp.sh. Every judge-scored metric (everything but LFS/CFS/EFS/LNS, which
+run-double.sh. Every judge-scored metric (everything but LFS/CFS/EFS/LNS, which
 are deterministic) is the actual mean judge score (attributes.Attribute.score),
 not a `min`-thresholded pass rate; `joint` is still the thresholded
 co-occurrence rate (attributes.Attribute.flags).
@@ -78,7 +78,7 @@ def main():
             if f.exists():
                 rows.append({"lang": lang_dir.name, "method": meth, **row_from(f)})
     if not rows:
-        raise SystemExit(f"no <method>.json under {a.dir}/*/ -- run run-comp.sh first")
+        raise SystemExit(f"no <method>.json under {a.dir}/*/ -- run run-double.sh first")
 
     exclude = {"lang", "method", *METRIC_COLS}
     attr_metric_cols = sorted({k for r in rows for k in r if k not in exclude})
