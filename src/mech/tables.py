@@ -87,6 +87,21 @@ def _slugs(run_dir, exp, suffix):
     return out
 
 
+def _triple_slugs(run_dir, suffix):
+    """_slugs' triple analogue -- mech/compose.py's --triples CLI writes
+    compose_<slug><suffix>.json (filename prefix "compose_", not
+    "compose_triple_") into the mech/compose_triple/ directory, so this
+    can't reuse _slugs(run_dir, "compose_triple", suffix) (that would glob
+    for a "compose_triple_*" filename prefix, matching nothing)."""
+    pat = f"{run_dir}/mech/compose_triple/compose_*{suffix}.json"
+    out = []
+    for f in sorted(glob.glob(pat)):
+        m = re.match(rf".*/compose_(.+){re.escape(suffix)}\.json$", f)
+        if m:
+            out.append(m.group(1))
+    return out
+
+
 def _numeric(cell):
     try:
         return float(cell.replace("+", "").replace("\\_", "_"))
@@ -928,11 +943,281 @@ def compose_summary_table(run_dir, kl_from_layer=None):
                   f, indent=1)
 
 
+# ----------------------------------------------------------------- triples (language + style + safety)
+#
+# Same 5 aggregate views as the pair versions above (compose_table,
+# compose_bounds_table, compose_logitlens_table, compose_emd_table,
+# compose_summary_table), reading mech/compose.py's --triples output instead
+# of --pairs. Kept as separate functions (not a shared N-ary implementation)
+# to match mech/compose.py's own triple-specific code; reads mech/compose_triple/
+# instead of mech/compose/ so a triple's 2 "+" separators in its slug never
+# collide with the pair glob (which would otherwise also match a triple file,
+# silently polluting the pair averages with 3-attribute data).
+
+
+def compose_table_triple(run_dir):
+    """compose_table's triple analogue -- aggregates mech/compose.py's
+    --triples output (mech/compose_triple/compose_<triple>.json) instead of
+    --pairs'. Gate coactivation/sign agreement are the genuine 3-way
+    statistics mech/compose.py's coactivate3/sign_agreement3 compute (not 3
+    pairwise numbers); interference is the pairwise-averaged ratio
+    plot_interference_triple already computed."""
+    comp_dir = f"{run_dir}/mech/compose_triple"
+    _skip_suffixes = ("_bounds_proj", "_bounds_norm", "_bounds_delta", "_bounds_pca",
+                      "_bounds_emd", "_logitlens")
+    triple_files = sorted(f for f in glob.glob(f"{comp_dir}/compose_*.json")
+                         if not os.path.basename(f)[:-len(".json")].endswith(_skip_suffixes))
+    triples = [os.path.basename(f)[len("compose_"):-len(".json")] for f in triple_files]
+    if not triples:
+        raise SystemExit(f"no compose_<triple>.json files under {comp_dir} -- "
+                         "run mech/compose.py --triples first")
+
+    coact_sep, coact_joint = [], []
+    sign_sep, sign_joint, gate_triples = [], [], []
+    interf_caa, interf_sep, interf_joint = [], [], []
+    interf_triples = []
+    for triple in triples:
+        c = json.load(open(f"{comp_dir}/compose_{triple}.json"))
+        if "coactivation" in c and c["coactivation"]["gen"].get("jointclas") is not None:
+            gate_triples.append(triple)
+            coact_sep.append(float(np.mean(np.abs(c["coactivation"]["gen"]["joint"]))))
+            coact_joint.append(float(np.mean(np.abs(c["coactivation"]["gen"]["jointclas"]))))
+            sa = c.get("sign_agreement", {}).get("gen", {})
+            sign_sep.append(sa.get("separate"))
+            sign_joint.append(sa.get("joint"))
+        if "interference" in c:
+            caa_vals = [v for v in c["interference"]["gen"].get("caa", []) if v is not None]
+            sep_vals = [v for v in c["interference"]["gen"]["separate"] if v is not None]
+            joint_vals = [v for v in c["interference"]["gen"].get("joint", []) if v is not None]
+            if sep_vals:
+                interf_triples.append(triple)
+                interf_caa.append(float(np.mean(caa_vals)) if caa_vals else None)
+                interf_sep.append(float(np.mean(sep_vals)))
+                interf_joint.append(float(np.mean(joint_vals)) if joint_vals else None)
+
+    def _mean(vals):
+        vals = [v for v in vals if v is not None]
+        return float(np.mean(vals)) if vals else None
+
+    def _fmt(v):
+        return f"{v:.3f}" if v is not None else "--"
+
+    rows = [
+        ["Gate coactivation $\\overline{A\\times B\\times C}$", "--",
+         _fmt(_mean(coact_sep)), _fmt(_mean(coact_joint))],
+        ["Sign agreement (3-way)", "--", _fmt(_mean(sign_sep)), _fmt(_mean(sign_joint))],
+        ["Interference ratio (pairwise avg.) "
+         "$\\overline{\\|\\Delta_X+\\Delta_Y\\|/(|a_X|+|a_Y|)}$",
+         _fmt(_mean(interf_caa)), _fmt(_mean(interf_sep)), _fmt(_mean(interf_joint))],
+    ]
+    n_jc = len(coact_sep)
+    jc_note = (f" {n_jc} of those {len(triples)} triples have a joint-trained checkpoint on disk, "
+               "which the coactivation and sign agreement columns are restricted to." if 0 < n_jc < len(triples) else "")
+    _latex_table(
+        f"{run_dir}/mech/table_compose_triple.tex", ["Metric", "CAA", "CLAS (sep.)", "CLAS-Joint"], rows,
+        caption=f"Triple analogue of Table~\\ref{{tab:coadaptation}} (mech/compose.py --triples), "
+                f"averaged over all {len(triples)} tested (language, style, safety) "
+                f"triples.{jc_note} \\textbf{{Gate coactivation}} is the mean $|A\\times B\\times C|$ "
+                "per layer over generated tokens (the product of all three gates, not a pairwise "
+                "number). \\textbf{{Sign agreement}} is the fraction of layers where no two of the "
+                "three gates actively oppose each other. \\textbf{{Interference ratio}} is the mean "
+                "of the 3 pairwise $\\|\\Delta_X+\\Delta_Y\\|/(|a_X|+|a_Y|)$ ratios (over the AB, AC, "
+                "BC pairs), each exactly the same law-of-cosines quantity the pair table uses. "
+                "\\textbf{{CLAS (sep.)}} composes three independently-trained CLAS gates by simply "
+                "adding them at inference; \\textbf{{CLAS-Joint}} trains all three gates together "
+                "from the start.")
+    with open(f"{run_dir}/mech/table_compose_triple.json", "w") as f:
+        json.dump({"n_triples": len(triples), "n_jointclas_triples": n_jc, "triples": triples,
+                   "coactivation_separate": float(np.mean(coact_sep)) if coact_sep else None,
+                   "coactivation_joint": float(np.mean(coact_joint)) if coact_joint else None,
+                   "interference_caa": _mean(interf_caa),
+                   "interference_separate": float(np.mean(interf_sep)) if interf_sep else None,
+                   "interference_joint": _mean(interf_joint),
+                   "interference_per_triple": {"triples": interf_triples, "caa": interf_caa,
+                                               "separate": interf_sep, "joint": interf_joint},
+                   "sign_agreement_separate": _mean(sign_sep),
+                   "sign_agreement_joint": _mean(sign_joint),
+                   "gate_per_triple": {"triples": gate_triples, "sign_agreement_separate": sign_sep,
+                                      "sign_agreement_joint": sign_joint,
+                                      "coactivation_separate": coact_sep, "coactivation_joint": coact_joint}},
+                  f, indent=1)
+    print(f"compose_table_triple: {len(triples)} triples ({n_jc} with joint-trained checkpoints)")
+
+
+def compose_bounds_table_triple(run_dir):
+    rows = []
+    for slug in _triple_slugs(run_dir, "_bounds_proj"):
+        d = json.load(open(f"{run_dir}/mech/compose_triple/compose_{slug}_bounds_proj.json"))
+        if "instructed" not in d:
+            continue
+        cell = {}
+        conds = ("baseline", "LAS", "CLAS") + (("joint",) if "joint" in d else ())
+        for cond in conds:
+            for metric in ("proj", "norm"):
+                delta = np.array([d[cond]["gen"][i][metric] - d["instructed"]["gen"][i][metric]
+                                   for i in range(len(d[cond]["gen"]))
+                                   if d[cond]["gen"][i] is not None and d["instructed"]["gen"][i] is not None])
+                cell[f"{cond}_{metric}_mean"] = float(delta.mean()) if len(delta) else float("nan")
+                cell[f"{cond}_{metric}_absmean"] = float(np.abs(delta).mean()) if len(delta) else float("nan")
+        rows.append((slug, cell))
+
+    header = ["Triple", "$\\bar\\Delta$ proj (CAA)", "$\\overline{|\\Delta|}$ proj (CAA)",
+              "$\\bar\\Delta$ proj (CLAS)", "$\\overline{|\\Delta|}$ proj (CLAS)",
+              "$\\bar\\Delta$ norm (CAA)", "$\\overline{|\\Delta|}$ norm (CAA)",
+              "$\\bar\\Delta$ norm (CLAS)", "$\\overline{|\\Delta|}$ norm (CLAS)"]
+    body = [[s.replace("_", "\\_")] + [f"{c[k]:+.2f}" for k in
+            ("LAS_proj_mean", "LAS_proj_absmean", "CLAS_proj_mean", "CLAS_proj_absmean",
+             "LAS_norm_mean", "LAS_norm_absmean", "CLAS_norm_mean", "CLAS_norm_absmean")]
+            for s, c in rows]
+    _latex_table(f"{run_dir}/mech/compose_triple/table_compose_triple_bounds.tex", header, body, average=True,
+                 caption="Triple analogue of table\\_compose\\_bounds (mech/compose.py's "
+                         "bounds\\_triple): each triple's three attributes traced on their own "
+                         "direction under the same composed steering, then averaged. "
+                         "$\\bar\\Delta$/$\\overline{|\\Delta|}$ and ``proj''/``norm'' are defined "
+                         "exactly as in table\\_bounds. The bottom row averages each column over "
+                         "every tested triple.")
+    with open(f"{run_dir}/mech/compose_triple/table_compose_triple_bounds.json", "w") as f:
+        json.dump({s: c for s, c in rows}, f, indent=1)
+
+    header2 = ["Metric", "CAA", "CLAS"]
+    body2 = [[m] + [f"{np.mean([c[f'{cond}_{m.lower()}_absmean'] for _, c in rows]):.2f}" for cond in ("LAS", "CLAS")]
+             for m in ("proj", "norm")]
+    _latex_table(f"{run_dir}/mech/compose_triple/table_compose_triple_bounds_avg.tex", header2, body2,
+                 caption="The table above's $\\overline{|\\Delta|}$ columns, further averaged "
+                         "over every tested triple.")
+
+
+def compose_logitlens_table_triple(run_dir, from_layer=0):
+    suffix = f"_from{from_layer}" if from_layer else ""
+    rows = []
+    for slug in _triple_slugs(run_dir, "_logitlens"):
+        if _pair_excluded(slug):
+            continue
+        d = json.load(open(f"{run_dir}/mech/compose_triple/compose_{slug}_logitlens.json"))
+        kl = d["kl_prompted"]
+        if "baseline" not in kl:
+            continue
+        base_mean, base_last = float(np.mean(kl["baseline"][from_layer:])), float(kl["baseline"][-1])
+        cell = {"base_mean": base_mean, "base_last": base_last}
+        for cond in ("LAS", "CLAS") + (("joint",) if "joint" in kl else ()):
+            m, last = float(np.mean(kl[cond][from_layer:])), float(kl[cond][-1])
+            cell[f"{cond}_mean"], cell[f"{cond}_last"] = m, last
+            cell[f"{cond}_red_mean"], cell[f"{cond}_red_last"] = base_mean - m, base_last - last
+        rows.append((slug, cell))
+
+    layer_note = f"layers {from_layer} onward" if from_layer else "every layer"
+    header = ["Triple", "KL base", "KL CAA", "$\\Delta$CAA", "KL CLAS", "$\\Delta$CLAS"]
+    body = [[s.replace("_", "\\_"), f"{c['base_mean']:.2f}", f"{c['LAS_mean']:.2f}",
+             f"{c['LAS_red_mean']:+.2f}", f"{c['CLAS_mean']:.2f}", f"{c['CLAS_red_mean']:+.2f}"]
+            for s, c in rows]
+    _latex_table(f"{run_dir}/mech/compose_triple/table_compose_triple_logitlens{suffix}.tex", header, body, average=True,
+                 caption="Triple analogue of table\\_compose\\_logitlens (mech/compose.py's "
+                         f"logitlens\\_triple), averaged over {layer_note}: KL($\\text{{cond}}"
+                         "\\Vert\\text{prompted}$) with ``prompted'' now all three attributes' "
+                         "instructions at once, CAA/CLAS both the three single-attribute modules "
+                         "composed (summed) the same way as the gate-composition analysis. The "
+                         "bottom row averages each column over every tested triple.")
+    with open(f"{run_dir}/mech/compose_triple/table_compose_triple_logitlens{suffix}.json", "w") as f:
+        json.dump({s: c for s, c in rows}, f, indent=1)
+
+    header2 = ["Metric", "CAA", "CLAS"]
+    body2 = [["KL (mean over layers)"] + [f"{np.mean([c[f'{cond}_mean'] for _, c in rows]):.2f}" for cond in ("LAS", "CLAS")],
+             ["$|\\Delta|$ vs. baseline"] + [f"{np.mean([abs(c[f'{cond}_red_mean']) for _, c in rows]):.2f}" for cond in ("LAS", "CLAS")]]
+    _latex_table(f"{run_dir}/mech/compose_triple/table_compose_triple_logitlens_avg{suffix}.tex", header2, body2,
+                 caption="The table above's KL and reduction columns, further averaged over every "
+                         "tested triple.")
+
+
+def compose_emd_table_triple(run_dir):
+    mean_rows, last_rows = [], []
+    for slug in _triple_slugs(run_dir, "_bounds_emd"):
+        f = f"{run_dir}/mech/compose_triple/compose_{slug}_bounds_emd.json"
+        if not os.path.exists(f):
+            continue
+        d = json.load(open(f))
+        mean_rows.append((slug, d["emd_vs_instructed_mean"]))
+        last_layer = str(d["layers"][-1])
+        last_rows.append((slug, d["emd_vs_instructed_per_layer"][last_layer]))
+
+    cap_common = ("Triple analogue of table\\_compose\\_emd (mech/compose.py's bounds\\_triple): same "
+                  "EMD-vs-instructed definition, ``instructed'' now all three attributes' instructions "
+                  "at once, CAA/CLAS both composed (summed). ")
+    header, body = _emd_header_body(mean_rows, lambda e: e)
+    _latex_table(f"{run_dir}/mech/compose_triple/table_compose_triple_emd.tex", header, body, average=True,
+                 caption=cap_common + "Averaged over every layer. The bottom row averages each "
+                         "column over every tested triple.")
+    header_last, body_last = _emd_header_body(last_rows, lambda e: e)
+    _latex_table(f"{run_dir}/mech/compose_triple/table_compose_triple_emd_lastlayer.tex", header_last, body_last,
+                 average=True,
+                 caption=cap_common + "Read at the last layer only. The bottom row averages each "
+                         "column over every tested triple.")
+    with open(f"{run_dir}/mech/compose_triple/table_compose_triple_emd.json", "w") as f:
+        json.dump({s: e for s, e in mean_rows}, f, indent=1)
+    with open(f"{run_dir}/mech/compose_triple/table_compose_triple_emd_lastlayer.json", "w") as f:
+        json.dump({s: e for s, e in last_rows}, f, indent=1)
+
+
+def compose_summary_table_triple(run_dir, kl_from_layer=None):
+    """compose_summary_table's triple analogue -- same 3 rows (Proj./KL/EMD),
+    same Baseline/CAA/(J)CLAS columns, reading table_compose_triple_bounds/
+    logitlens/emd's own JSON dumps."""
+    kl_name = (f"table_compose_triple_logitlens_from{kl_from_layer}.json" if kl_from_layer is not None
+              else "table_compose_triple_logitlens.json")
+    paths = {"proj": f"{run_dir}/mech/compose_triple/table_compose_triple_bounds.json",
+             "kl": f"{run_dir}/mech/compose_triple/{kl_name}",
+             "emd": f"{run_dir}/mech/compose_triple/table_compose_triple_emd.json"}
+    missing = [k for k, p in paths.items() if not os.path.exists(p)]
+    if missing:
+        raise SystemExit(f"run `compose_bounds_table_triple`/`compose_logitlens_table_triple`/"
+                         f"`compose_emd_table_triple` for this run_dir first "
+                         f"(missing {', '.join(paths[k] for k in missing)})")
+    proj = json.load(open(paths["proj"]))
+    kl = json.load(open(paths["kl"]))
+    emd = json.load(open(paths["emd"]))
+
+    def avg(d, fn):
+        vals = [fn(v) for v in d.values()]
+        return float(np.mean(vals)) if vals else float("nan")
+
+    kl_label = (f"KL($\\cdot\\Vert$prompted), layers $\\geq${kl_from_layer}"
+               if kl_from_layer is not None else "KL($\\cdot\\Vert$prompted)")
+    rows = [
+        ("Proj. $\\overline{|\\Delta|}$ vs. instr.",
+         avg(proj, lambda c: c["baseline_proj_absmean"]),
+         avg(proj, lambda c: c["LAS_proj_absmean"]),
+         avg(proj, lambda c: c.get("joint_proj_absmean", c["CLAS_proj_absmean"]))),
+        (kl_label,
+         avg(kl, lambda c: c["base_mean"]),
+         avg(kl, lambda c: c["LAS_mean"]),
+         avg(kl, lambda c: c.get("joint_mean", c["CLAS_mean"]))),
+        ("EMD vs. instr.",
+         avg(emd, lambda c: (c["baseline"]["pc1"] + c["baseline"]["pc2"]) / 2),
+         avg(emd, lambda c: (c["LAS"]["pc1"] + c["LAS"]["pc2"]) / 2),
+         avg(emd, lambda c: ((c.get("joint") or c["CLAS"])["pc1"] + (c.get("joint") or c["CLAS"])["pc2"]) / 2)),
+    ]
+    extra_caption = (f" KL is restricted to layers {kl_from_layer} onward." if kl_from_layer is not None else "")
+    header = ["Metric ($\\downarrow$)", "Baseline", "CAA", "(J)CLAS"]
+    body = [[name, f"{base:.2f}", f"{las:.2f}", f"{jclas:.2f}"] for name, base, las, jclas in rows]
+    _latex_table(f"{run_dir}/mech/table_compose_triple_summary.tex", header, body,
+                 caption="Triple analogue of Table~\\ref{tab:characterization-quantitative}'s "
+                         "Comp. block: one number per analysis (table\\_compose\\_triple\\_bounds/"
+                         "logitlens/emd), averaged over every tested (language, style, safety) "
+                         "triple, for the composed CAA (three independently-tuned constant alphas, "
+                         "summed) and the actual jointly-trained gate (Joint-CLAS, mech/compose.py's "
+                         "joint\\_triple\\_augment -- falls back to CLAS-separate for any triple "
+                         "without a joint-trained checkpoint on disk)." + extra_caption)
+    with open(f"{run_dir}/mech/table_compose_triple_summary.json", "w") as f:
+        json.dump({name: {"Baseline": base, "CAA": las, "JointCLAS": jclas} for name, base, las, jclas in rows},
+                  f, indent=1)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("which", choices=["bounds", "logitlens", "contextual", "position", "emd",
                                      "summary", "compose", "compose_bounds", "compose_logitlens",
-                                     "compose_emd", "compose_summary"])
+                                     "compose_emd", "compose_summary", "compose_triple",
+                                     "compose_bounds_triple", "compose_logitlens_triple",
+                                     "compose_emd_triple", "compose_summary_triple"])
     p.add_argument("--run_dir", required=True)
     p.add_argument("--model", default="", help="required for --contextual (true layer count)")
     p.add_argument("--attrs", default=(
@@ -971,6 +1256,16 @@ def main():
         compose_emd_table(a.run_dir)
     elif a.which == "compose_summary":
         compose_summary_table(a.run_dir, a.from_layer or None)
+    elif a.which == "compose_triple":
+        compose_table_triple(a.run_dir)
+    elif a.which == "compose_bounds_triple":
+        compose_bounds_table_triple(a.run_dir)
+    elif a.which == "compose_logitlens_triple":
+        compose_logitlens_table_triple(a.run_dir, a.from_layer)
+    elif a.which == "compose_emd_triple":
+        compose_emd_table_triple(a.run_dir)
+    elif a.which == "compose_summary_triple":
+        compose_summary_table_triple(a.run_dir, a.from_layer or None)
 
 
 if __name__ == "__main__":
