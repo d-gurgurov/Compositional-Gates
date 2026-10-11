@@ -5,7 +5,7 @@ steering, CAA-single/CLAS-single (one attribute alone, averaged over
 language+behaviour pair, or a language+style+safety triple -- independently
 tuned then composed via steering.Compose, averaged over --pairs, each spec a
 comma-joined list of however many attributes) -- all reusing whatever
-directions/sensing vectors/swept alphas run.sh and run-comp.sh already
+directions/sensing vectors/swept alphas run-single.sh and run-double.sh already
 produced, no retraining.
 
 0-shot multiple choice, scored by comparing the logits of the answer letters
@@ -41,8 +41,8 @@ from collections import defaultdict
 import torch
 
 sys.path.insert(0, "src")
-from attributes import parse_attrs  # noqa: E402
-from compose_eval import build_compose  # noqa: E402
+from attributes import attrs_slug, parse_attrs  # noqa: E402
+from compose_eval import build_compose, build_joint_compose  # noqa: E402
 from evaluate import build_fn  # noqa: E402
 from steering import BlockIntervention  # noqa: E402
 from utils import MODEL, chat, load_pt, load_model, n_layers, save_json, set_seed  # noqa: E402
@@ -105,25 +105,32 @@ MMLU_SUBJECTS = sorted(SUBCATEGORIES) + ["Average"]
 # summary/table, not just the per-subject rows in the CSV.
 MMLU_REPORT_KEYS = MMLU_SUBJECTS + [c for c in MMLU_CATS if c != "Average"]
 
-# The five reported conditions, in report order; "single" methods average over
+# The six reported conditions, in report order; "single" methods average over
 # --attrs, "composed" methods average over --pairs (see module docstring).
-CONDITIONS = ["none", "CAA-single", "CLAS-single", "CAA-composed", "CLAS-composed"]
+# Joint-CLAS has no single-attribute analogue -- joint training only means
+# something once there are 2+ attributes to train *together* -- so it only
+# ever appears as a composed condition, for both pairs and triples.
+CONDITIONS = ["none", "CAA-single", "CLAS-single", "CAA-composed", "CLAS-composed", "Joint-CLAS-composed"]
 COND_LABEL = {"none": "Baseline", "CAA-single": "CAA (sing.)", "CLAS-single": "CLAS (sing.)",
-             "CAA-composed": "CAA (comp.)", "CLAS-composed": "CLAS (comp.)"}
+             "CAA-composed": "CAA (comp.)", "CLAS-composed": "CLAS (comp.)",
+             "Joint-CLAS-composed": "Joint-CLAS (comp.)"}
 
 # Per-condition symbol + colour, matching tables/make_tables.py's METHOD_SYMBOL/
-# ROWCOLOR palette (CAA -> gamma/steercolor, CLAS -> nu(x)/contextcolor; the two
-# row-tint hexes are the same light grey/green used there for the Prompted/CLAS
-# rows). Keeps this table visually consistent with the rest of the paper.
+# ROWCOLOR palette (CAA -> gamma/steercolor, CLAS -> nu(x)/contextcolor,
+# Joint-CLAS -> nu^joint(x)/jointcolor; the row-tint hexes are the same light
+# grey/green used there for the Prompted/CLAS rows). Keeps this table
+# visually consistent with the rest of the paper.
 COND_SYMBOL = {
     "CAA-single": (r"\boldsymbol{\gamma}", "steercolor"),
     "CLAS-single": (r"\boldsymbol{\nu}(x)", "contextcolor"),
     "CAA-composed": (r"\boldsymbol{\gamma}", "steercolor"),
     "CLAS-composed": (r"\boldsymbol{\nu}(x)", "contextcolor"),
+    "Joint-CLAS-composed": (r"\boldsymbol{\nu}^{\mathrm{joint}}(x)", "jointcolor"),
 }
 COL_GREY = "EDEDED"    # light grey  -- No steering (reference baseline)
 COL_GREEN = "E4F3E4"   # light green -- CLAS (learned gate)
-ROWCOLOR = {"none": COL_GREY, "CLAS-single": COL_GREEN, "CLAS-composed": COL_GREEN}
+ROWCOLOR = {"none": COL_GREY, "CLAS-single": COL_GREEN, "CLAS-composed": COL_GREEN,
+           "Joint-CLAS-composed": COL_GREEN}
 
 REQUIRE_KNOWLEDGE = ("% requires: \\usepackage{booktabs}  \\usepackage[table]{xcolor}  "
                      "\\usepackage{graphicx}  \\usepackage{fontawesome5}\n"
@@ -390,15 +397,28 @@ def evaluate_benchmark(bench, items, model, tok, layers, a, dir_dir, sens_dir):
         except (FileNotFoundError, SystemExit) as e:
             print(f"skip {spec}: {e}"); continue
 
-        for method, cond in (("las", "CAA-composed"), ("clas", "CLAS-composed")):
+        for method, cond in (("las", "CAA-composed"), ("clas", "CLAS-composed"),
+                            ("jointclas", "Joint-CLAS-composed")):
             try:
-                fn = build_compose(combo_attrs, method, layers, model.device,
-                                   alphas=alphas, dir_dir=dir_dir, sens_dir=sens_dir)
+                if method == "jointclas":
+                    # The jointly-trained gate (sensing_joint.py) is specific to
+                    # this exact attribute combo, one file per language -- same
+                    # path run-double.sh itself writes ($C/sensing/joint_$L.pt,
+                    # with $C's TAG built from the non-language attrs only --
+                    # the language is folded into the filename, not the slug).
+                    lang_attr = next(x for x in combo_attrs if x.kind == "lang")
+                    slug = attrs_slug([x for x in combo_attrs if x.kind != "lang"])
+                    joint_sensing = f"{a.run_dir}/compose/{slug}/sensing/joint_{lang_attr.value}.pt"
+                    fn = build_joint_compose(combo_attrs, layers, model.device,
+                                             dir_dir=dir_dir, joint_sensing=joint_sensing)
+                else:
+                    fn = build_compose(combo_attrs, method, layers, model.device,
+                                       alphas=alphas, dir_dir=dir_dir, sens_dir=sens_dir)
                 preds = mc_predict(model, tok, items, layers, fn=fn, batch_size=a.batch_size)
-            except (FileNotFoundError, SystemExit) as e:
+            except (FileNotFoundError, SystemExit, StopIteration) as e:
                 print(f"skip {spec} {cond}: {e}"); continue
             acc, n = score(items, preds)
-            print(f"[{BENCH_LABEL[bench]}]   {spec:24} {cond:14}: Average={acc['Average']:.3f}")
+            print(f"[{BENCH_LABEL[bench]}]   {spec:24} {cond:20}: Average={acc['Average']:.3f}")
             add_rows(cond, spec, acc, n, base_acc)
         n_pairs += 1
         combo_size = max(combo_size, len(combo_attrs))
@@ -463,7 +483,8 @@ def combined_table(all_summaries, meta, benches, out):
             v = s.get("Average")
             vals.append(v)
             cells.append(f"{100 * v:.1f}" if v is not None else "--")
-        avg = sum(vals) / len(vals) if vals else None
+        present = [v for v in vals if v is not None]
+        avg = sum(present) / len(present) if present else None
         cells.append(f"{100 * avg:.1f}" if avg is not None else "--")
         tint = ROWCOLOR.get(key)
         pre = f"\\rowcolor[HTML]{{{tint}}}" if tint else ""
@@ -558,7 +579,12 @@ def main():
     print(f"wrote {path}")
     save_json({"summaries": all_summaries, "meta": meta}, f"{out}/knowledge_summary.json")
 
-    ready = [b for b in benches if meta[b]["n_attrs"] and meta[b]["n_pairs"]]
+    # Only n_pairs is required -- --attrs "" (composed-only runs, e.g. the
+    # triples campaign) legitimately has n_attrs=0, and the table functions
+    # already skip any CONDITIONS key absent from summary (single-attribute
+    # rows just don't appear), so gating on n_attrs here would silently drop
+    # the table even though every composed-condition row is present.
+    ready = [b for b in benches if meta[b]["n_pairs"]]
     if ready:
         combined_table(all_summaries, meta, ready, f"{out}/knowledge_table.tex")
         if "mmlu" in ready:
