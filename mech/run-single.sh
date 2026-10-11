@@ -1,7 +1,7 @@
 #!/bin/bash
-# Mechanistic figures that only need the single-attribute stage (run.sh),
-# not run-comp.sh's compositional artefacts. A restricted subset of
-# mech/run.sh's pipeline: direction_similarity/contextual/bounds/logitlens
+# Mechanistic figures that only need the single-attribute stage (run-single.sh),
+# not run-double.sh's compositional artefacts. A restricted subset of
+# mech/run-single.sh's pipeline: direction_similarity/contextual/bounds/logitlens
 # never touch compose/, and position.py handles --attrs and --pairs
 # independently (skips --pairs cleanly via its own try/except when the
 # compositional data isn't there yet -- passed empty here on purpose).
@@ -27,4 +27,4 @@ python src/mech/position.py   --attrs "$ATTRS" --pairs "" --model "$MODEL" --run
 python src/mech/logitlens.py  --attrs "$ATTRS" --model "$MODEL" --run_dir "$RUN"
 
 echo "single-attribute figures under $RUN/mech/{direction_similarity,contextual,bounds,position,logitlens}/"
-echo "note: compose.py and manifold.py skipped -- they need run-comp.sh's compositional artefacts"
+echo "note: compose.py and manifold.py skipped -- they need run-double.sh's compositional artefacts"
