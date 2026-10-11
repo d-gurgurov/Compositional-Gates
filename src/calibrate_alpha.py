@@ -1,5 +1,5 @@
 """Median residual-stream norm ||h|| of a model, to hand-pick its scale-dependent
-hyperparameters in run.sh / run-comp.sh (LAS alpha grid, CLAS anchor target,
+hyperparameters in run-single.sh / run-double.sh (LAS alpha grid, CLAS anchor target,
 LR_B, sensing lr_w grid).
 
 LAS alpha is an absolute magnitude added along a unit-norm direction at every
