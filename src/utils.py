@@ -18,7 +18,7 @@ def model_slug(name: str) -> str:
 
 
 def run_dir_for(model: str) -> str:
-    """Default runs/ directory of a model (what run.sh / run-comp.sh write to)."""
+    """Default runs/ directory of a model (what run-single.sh / run-double.sh write to)."""
     return f"runs/{model_slug(model)}"
 
 
