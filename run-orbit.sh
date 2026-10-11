@@ -9,11 +9,15 @@ export HF_TOKEN="${HF_TOKEN:-$(cat "$HOME/.cache/huggingface/token")}"
 # calibrated on the tuning slice, plus rotation-only and constant boosts. Outputs:
 # runs/<model>/compose/<combo-slug>/orbit/<language>.json, <combo-slug> being
 # attrs_slug() of the combo (e.g. "cot_present+jailbreak_present" for a triple),
-# matching run-comp.sh's TAG convention so a triple never collides with its pair's
+# matching run-double.sh's TAG convention so a triple never collides with its pair's
 # directory. Combos with an existing output are skipped, so a job cut short by its
-# time limit can be resubmitted. Usage:
-#   MODEL=meta-llama/Llama-3.1-8B-Instruct ./run-orbit.sh
-#   MODEL=... BEHAVS="cot:present,jailbreak:present cot:present,truthfulness:truthful" ./run-orbit.sh
+# time limit can be resubmitted. BEHAVS entries are N-ary: a single-token
+# entry (e.g. "cot:present") composes with the language into a double
+# (2-attribute) combo -- the default, matching run-double.sh's own BEHAVIOURS;
+# a comma-joined entry (e.g. "cot:present,jailbreak:present") composes into a
+# triple (3-attribute) combo -- matching run-triple.sh's COMBOS. Usage:
+#   MODEL=meta-llama/Llama-3.1-8B-Instruct ./run-orbit.sh                              # double (default)
+#   MODEL=... BEHAVS="cot:present,jailbreak:present cot:present,truthfulness:truthful" ./run-orbit.sh  # triple
 
 MODEL="${MODEL:?set MODEL to a Hugging Face model id}"
 LANGS="${LANGS:-ru ja de it ko es ar pl en}"
