@@ -406,7 +406,7 @@ class Attribute:
         Only for the two-pole register STYLES (formality/certainty/humor/cot/
         verbosity) -- the EXTERNAL_EVAL kinds (jailbreak/truthfulness/bias/
         toxicity) and task already read real exhibited text in probe() itself.
-        Both poles must already be distilled (run.sh/run-comp.sh's gold pass
+        Both poles must already be distilled (run-single.sh/run-double.sh's gold pass
         does this for whichever behaviours are in BEHAVIORS/COMBOS).
         """
         if self.kind not in STYLES or self.kind in EXTERNAL_EVAL or self.kind == "task":
