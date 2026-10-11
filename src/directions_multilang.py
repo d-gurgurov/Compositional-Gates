@@ -3,7 +3,7 @@ directions with the 7 unseen input languages from cross_lingual_eval.py
 (zh/pt/hi/fr/cz/el/no) folded into the diff-of-means negative pool, instead
 of contrasting each trained language only against the other 8 trained ones
 (data.py's probe_set(style="multi"), the real campaign's default -- see
-run.sh/run-comp.sh's PROBE_STYLE). Behaviour (cot/formality/humor)
+run-single.sh/run-double.sh's PROBE_STYLE). Behaviour (cot/formality/humor)
 directions are untouched -- this ablation only touches the lang half.
 
 Every output is written under directions_multilang/, never touching the
