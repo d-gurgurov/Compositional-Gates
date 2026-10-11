@@ -26,7 +26,7 @@ from attributes import parse_attrs  # noqa: E402
 from utils import load_pt  # noqa: E402
 from mech._style import C, SMALL, save, setup  # noqa: E402
 
-# The full set used everywhere else in the campaign (run.sh's LANGS/BEHAVIOURS,
+# The full set used everywhere else in the campaign (run-single.sh's LANGS/BEHAVIOURS,
 # mech/run-single.sh's ATTRS) -- was previously a smaller ad hoc subset here
 # (missing pl/en and several behaviour poles), which made this the one script
 # in the pipeline quietly summarizing a different attribute set than the rest.
@@ -37,7 +37,7 @@ DEFAULT_ATTRS = ("de,es,it,ja,ko,ru,ar,pl,en,"
                  "bias:unbiased,bias:biased,toxicity:nontoxic,toxicity:toxic")
 
 # The two behaviour groups crossed in the triple-composition campaign
-# (run-comp.sh's style pole x safety pole combos): style is "how", safety is
+# (run-double.sh's style pole x safety pole combos): style is "how", safety is
 # "what" -- the same split used to choose cot/humor/formality vs
 # jailbreak/truthfulness/bias/toxicity as the triples' two non-language legs.
 STYLE_KINDS = {"cot", "formality", "humor"}
