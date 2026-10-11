@@ -4,7 +4,7 @@ activation units, before directions.py unit-normalizes d_l. Every saved
 direction has norm 1 by construction (directions.mean_diff), so this is not
 cached anywhere -- redoes the same probe forward passes as directions.py,
 keeping ||diff|| instead of dividing it out. One plot per model, one line
-per attribute (languages use probe_style="multi" to match run.sh's
+per attribute (languages use probe_style="multi" to match run-single.sh's
 PROBE_STYLE, exactly like directions.py's --langs path; behaviours use
 attr.probe(), exactly like its --attrs path).
 
