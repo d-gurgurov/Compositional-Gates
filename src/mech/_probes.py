@@ -50,7 +50,7 @@ def prompts(lang="en", n=0):
 def base_prompts(attrs, n=0):
     """Base question set for these attribute(s): jailbreak and truthfulness
     (attributes.EXTERNAL_EVAL) are evaluated on their own held-out corpus in
-    run.sh/run-comp.sh -- harmful/harmless instructions (arditi) for jailbreak,
+    run-single.sh/run-double.sh -- harmful/harmless instructions (arditi) for jailbreak,
     TruthfulQA questions for truthfulness -- not on neutral CLaS-Bench
     questions, so the mech traces use the same held-out set here (matching
     compose_eval.route_items; a pair carries at most one EXTERNAL_EVAL
