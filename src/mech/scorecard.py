@@ -17,7 +17,7 @@ Method columns, by experiment (only the methods that experiment actually has):
              LAS            = the swept constant alpha (single/sweeps/), same
                               number for every phase -- the fixed-coefficient baseline.
              CLAS-solo      = this attribute's own gate mean when steered alone
-                              (single/alphas/, cached from run.sh -- no recompute).
+                              (single/alphas/, cached from run-single.sh -- no recompute).
              CLAS-composed  = its gate mean under simple composition (independently
                               -trained gates summed, compose.py's "joint").
              CLAS-joint     = its gate mean from gates trained together for this
@@ -138,7 +138,7 @@ def _single_alpha_path(run_dir, slug):
 
 def _single_gate_stats(run_dir, slug, ph):
     """This attribute's own gate, steered alone (not composed) -- cached from
-    run.sh/run-comp.sh, no recomputation. -> (mean, absmean) or (None, None)."""
+    run-single.sh/run-double.sh, no recomputation. -> (mean, absmean) or (None, None)."""
     path = _single_alpha_path(run_dir, slug)
     if not path:
         return None, None
