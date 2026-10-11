@@ -39,7 +39,8 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, "src")
-from attributes import instruction, parse_attrs  # noqa: E402
+from attributes import attrs_slug, instruction, parse_attrs  # noqa: E402
+from compose_eval import build_compose, build_joint_compose  # noqa: E402
 from directions import auc, collect, mean_diff  # noqa: E402
 from steering import CLAS, Compose, LAS  # noqa: E402
 from utils import MODEL, run_dir_for, load_model, load_pt, n_layers, set_seed  # noqa: E402
@@ -969,6 +970,429 @@ def run_pair(model, tok, A, B, run_dir, limit, mnt, bs, out, n_probe=900, subspa
         json.dump(js, f, indent=1)
 
 
+#
+# ----------------------------------------------------------------- triples (language + style + safety)
+#
+# Separate, triple-specific copies of the pair machinery above -- deliberately
+# not a generalized N-ary rewrite of run_pair/bounds_pair/logitlens_pair/
+# joint_pair_augment (those stay exactly as they are for the 126-pair
+# campaign). Three design choices, specific to the 3-attribute case:
+#   - gate coactivation / sign agreement: a genuine 3-way statistic (product
+#     of all three gates' means; fraction of layers where all three gates
+#     agree in sign), not the 3 pairwise numbers separately.
+#   - interference ratio: pairwise-averaged -- the 3 pairwise ||delta_X+
+#     delta_Y||/(|a_X|+|a_Y|) ratios (AB, AC, BC), each exactly the same
+#     2-vector law-of-cosines quantity plot_interference already uses,
+#     simply averaged over the 3 pairs. (The literal 3-vector law of cosines
+#     would need all 3 pairwise cosines anyway -- this keeps the same
+#     per-pair quantity/meaning as the rest of the diagnostics table instead
+#     of introducing a qualitatively different one.)
+#   - CAA/CLAS-separate/Joint-CLAS composition itself reuses compose_eval.py's
+#     build_compose/build_joint_compose (already N-ary -- the same helpers
+#     knowledge.py's triple condition uses), rather than hand-rolling 3
+#     LAS/CLAS parts the way run_pair's clas() helper does for 2.
+#
+
+
+def coactivate3(gA, gB, gC):
+    """Per layer, the product of all three attributes' mean gate
+    coefficients -- the 3-way analogue of coactivate's 2-term product."""
+    return [None if a is None or b is None or c is None else a * b * c
+            for a, b, c in zip(gA, gB, gC)]
+
+
+def sign_agreement3(gA, gB, gC):
+    """Fraction of layers where no two of the three gates actively oppose
+    each other (a*b>=0 and a*c>=0 and b*c>=0 -- equivalent to "all three
+    share the same sign, treating 0 as compatible with anything"). 1.0 =
+    never fighting at any pairwise level, 0.0 = some pair fights at every
+    layer."""
+    rows = [(a, b, c) for a, b, c in zip(gA, gB, gC) if a is not None and b is not None and c is not None]
+    if not rows:
+        return None
+    return sum(1 for a, b, c in rows if a * b >= 0 and a * c >= 0 and b * c >= 0) / len(rows)
+
+
+def raw_gate_triple(model, tok, prompts, layers, subA, subB, subC, mnt, bs, phase="gen"):
+    """raw_gate's 3-attribute analogue -- per-token, per-layer alpha for all
+    three subs, no mean-over-tokens collapse."""
+    fn = Compose([("A", subA), ("B", subB), ("C", subC)])
+    if phase == "gen":
+        rA, rB, rC = _gen(model, tok, prompts, layers, fn, [subA, subB, subC], mnt, bs)
+    else:
+        rA, rB, rC = _prompt(model, tok, prompts, layers, fn, [subA, subB, subC], bs)
+    return ({l: rA[l]["alpha"] for l in layers}, {l: rB[l]["alpha"] for l in layers},
+           {l: rC[l]["alpha"] for l in layers})
+
+
+def per_layer_sign_agreement3(gA, gB, gC, layers):
+    """per_layer_sign_agreement's 3-attribute analogue -- per-layer fraction
+    of tokens where all three gates' raw per-token values agree (no pairwise
+    opposition, see sign_agreement3)."""
+    out = []
+    for l in layers:
+        a, b, c = gA[l], gB[l], gC[l]
+        if a.numel() == 0:
+            out.append(None)
+            continue
+        ok = ((a * b) >= 0) & ((a * c) >= 0) & ((b * c) >= 0)
+        out.append(float(ok.float().mean()))
+    return out
+
+
+def _pairwise_ratio(gX, gY, cos):
+    """The same per-layer combined/naive-sum magnitude ratio plot_interference's
+    nested ratio() computes for one pair -- factored out here so
+    plot_interference_triple can average it over the 3 pairs (AB, AC, BC)
+    without duplicating the law-of-cosines math."""
+    naive = [None if x is None or y is None else abs(x) + abs(y) for x, y in zip(gX, gY)]
+    comb = combined_magnitude(gX, gY, cos)
+    return [None if c is None or n is None or n < 1e-6 else c / n for c, n in zip(comb, naive)]
+
+
+def _avg3(*ratios):
+    """Per-layer mean of 2 or 3 same-length ratio lists, skipping None at
+    that layer in any list -- used to average the 3 pairwise interference
+    ratios (AB, AC, BC) into one series per condition."""
+    out = []
+    for vals in zip(*ratios):
+        ok = [v for v in vals if v is not None]
+        out.append(sum(ok) / len(ok) if ok else None)
+    return out
+
+
+def plot_interference_triple(jA, jB, jC, jcA, jcB, jcC, ortho_ab, ortho_ac, ortho_bc, L, stem,
+                             lA=None, lB=None, lC=None):
+    """Triple analogue of plot_interference: same CAA / CLAS-separate /
+    Joint-CLAS comparison, but each condition's ratio is the mean of the 3
+    pairwise ratios (AB, AC, BC) instead of a single pair's ratio (see
+    module-level docstring for why pairwise-averaged, not a literal 3-vector
+    law of cosines)."""
+    setup()
+    import matplotlib.pyplot as plt
+
+    def avg_ratio(gA, gB, gC):
+        return _avg3(_pairwise_ratio(gA, gB, ortho_ab), _pairwise_ratio(gA, gC, ortho_ac),
+                    _pairwise_ratio(gB, gC, ortho_bc))
+
+    out = {}
+    for ph in ("prompt", "gen"):
+        r_sep = avg_ratio(gate(jA, ph, L), gate(jB, ph, L), gate(jC, ph, L))
+        out[ph] = {"separate": r_sep}
+        fig, a = plt.subplots(figsize=SMALL)
+        if lA is not None:
+            r_caa = avg_ratio(gate(lA, ph, L), gate(lB, ph, L), gate(lC, ph, L))
+            out[ph]["caa"] = r_caa
+            a.plot(L, r_caa, color=C[1], lw=2.2, label="CAA")
+        a.plot(L, r_sep, color=C[4], lw=2.2, label="CLAS (separate)")
+        if jcA is not None:
+            r_joint = avg_ratio(gate(jcA, ph, L), gate(jcB, ph, L), gate(jcC, ph, L))
+            out[ph]["joint"] = r_joint
+            a.plot(L, r_joint, color=C[0], lw=2.2, label="Joint-CLAS")
+        a.axhline(1, color="k", lw=0.5, ls=":")
+        a.set_ylim(0, 1.05); a.set_xlabel("Layer"); a.set_ylabel("Combined / naive-sum magnitude (pairwise avg.)")
+        a.legend(loc="best", fontsize=6.5, frameon=False)
+        save(fig, f"{stem}_interference_{ph}.pdf")
+    return out
+
+
+def plot_gate_behavior_triple(model, tok, prompts, mnt, bs, jA, jB, jC, jcA, jcB, jcC,
+                              cA, cB, cC, kA, kB, kC, L, stem):
+    """Triple analogue of plot_gate_behavior: sign agreement (3-way, from a
+    fresh raw per-token trace) on top, coactivation (3-way product of the
+    already-traced per-layer means) on the bottom, separate vs. joint."""
+    setup()
+    import matplotlib.pyplot as plt
+    coact_out, sign_out = {}, {}
+    for ph in ("prompt", "gen"):
+        sep = sign_agreement3(gate(jA, ph, L), gate(jB, ph, L), gate(jC, ph, L))
+        sign_out[ph] = {"separate": sep}
+        coact_sep = coactivate3(gate(jA, ph, L), gate(jB, ph, L), gate(jC, ph, L))
+        coact_out[ph] = {"joint": coact_sep}
+        if jcA is not None:
+            joint = sign_agreement3(gate(jcA, ph, L), gate(jcB, ph, L), gate(jcC, ph, L))
+            sign_out[ph]["joint"] = joint
+            coact_out[ph]["jointclas"] = coactivate3(gate(jcA, ph, L), gate(jcB, ph, L), gate(jcC, ph, L))
+
+        gA_sep, gB_sep, gC_sep = raw_gate_triple(model, tok, prompts, L, cA, cB, cC, mnt, bs, phase=ph)
+        sign_line_sep = per_layer_sign_agreement3(gA_sep, gB_sep, gC_sep, L)
+        sign_line_joint = None
+        if jcA is not None:
+            gA_j, gB_j, gC_j = raw_gate_triple(model, tok, prompts, L, kA, kB, kC, mnt, bs, phase=ph)
+            sign_line_joint = per_layer_sign_agreement3(gA_j, gB_j, gC_j, L)
+
+        fig, (top, bot) = plt.subplots(2, 1, figsize=SMALL, sharex=True)
+        top.plot(L, sign_line_sep, color=C[4], lw=2.2, label="Separate")
+        if sign_line_joint is not None:
+            top.plot(L, sign_line_joint, color=C[0], lw=2.2, label="Joint")
+        top.set_ylim(0, 1.05); top.set_yticks([0, 0.5, 1]); top.set_ylabel("Sign agree.")
+        top.tick_params(labelbottom=False)
+
+        bot.plot(L, coact_sep, color=C[4], lw=2.2, label="Separate")
+        if jcA is not None:
+            bot.plot(L, coact_out[ph]["jointclas"], color=C[0], lw=2.2, label="Joint")
+        bot.axhline(0, color="k", lw=0.6)
+        bot.yaxis.set_major_locator(plt.MaxNLocator(3))
+        bot.set_xlabel("Layer"); bot.set_ylabel("Gate coact.")
+        bot.legend(loc="best", fontsize=7.5, frameon=False)
+        fig.tight_layout()
+        save(fig, f"{stem}_gate_behavior_{ph}.pdf")
+    return coact_out, sign_out
+
+
+def _avg_triple_trace(tA, tB, tC, L):
+    """_avg_pair_trace's 3-attribute analogue -- averages the same per-layer
+    stats over all three attributes' own traces under the shared composed
+    intervention."""
+    out = {}
+    for ph in ("prompt", "gen"):
+        row = {}
+        for l in L:
+            a, b, c = tA[ph][l], tB[ph][l], tC[ph][l]
+            row[l] = None if a is None or b is None or c is None else \
+                {k: (a[k] + b[k] + c[k]) / 3 for k in a}
+        out[ph] = row
+    return out
+
+
+def _joint_sensing_path(run_dir, A, B, Z):
+    """The on-disk joint-sensing checkpoint for a (language, style, safety)
+    triple: run-double.sh's own TAG convention keys this by the non-language
+    attrs only (style+safety, in spec order), with the language folded into
+    the filename instead -- see knowledge.py's build_joint_compose fix this
+    session for the same convention. -> (lang_attr, path).
+
+    (Third attribute is named Z, not C -- mech._style.C is the color
+    palette this whole module uses everywhere else; naming it C here would
+    silently shadow that global inside every triple function.)"""
+    lang_attr = next(x for x in (A, B, Z) if x.kind == "lang")
+    non_lang = [x for x in (A, B, Z) if x.kind != "lang"]
+    slug = attrs_slug(non_lang)
+    return lang_attr, f"{run_dir}/compose/{slug}/sensing/joint_{lang_attr.value}.pt"
+
+
+def bounds_triple(model, tok, A, B, Z, run_dir, limit, mnt, bs, out_proj, out_norm, out_delta,
+                  do_pca=False, out_pca=None, out_emd=None):
+    """bounds_pair's 3-attribute analogue: baseline / instructed (all three
+    attributes' instructions) / CAA-composed / CLAS-composed, each traced on
+    its own direction then averaged (_avg_triple_trace)."""
+    L = list(range(n_layers(model)))
+    attrs = [A, B, Z]
+    dirs = {a.key: load_pt(f"{run_dir}/directions/directions_{a.slug}.pt")["directions"].to(model.device)
+           for a in attrs}
+    zprobes = {a.key: zero_probe(dirs[a.key], model.device) for a in attrs}
+    alphas = [best_alpha(run_dir, a.slug) for a in attrs]
+
+    las = build_compose(attrs, "las", L, model.device, alphas=alphas, dir_dir=f"{run_dir}/directions")
+    clas = build_compose(attrs, "clas", L, model.device, dir_dir=f"{run_dir}/directions", sens_dir=f"{run_dir}/sensing")
+
+    base_p = base_prompts(attrs, limit)
+    instr_p = [f"{p}\n\n{instruction(attrs)}" for p in base_p]
+
+    T = {}
+    for cond, fn, prompts in (
+        ("baseline", Compose([(a.key, zprobes[a.key]) for a in attrs]), base_p),
+        ("instructed", Compose([(a.key, zprobes[a.key]) for a in attrs]), instr_p),
+        ("LAS", las, base_p),
+        ("CLAS", clas, base_p),
+    ):
+        subs = [s for _, s in fn.parts]
+        tA, tB, tC = trace_joint(model, tok, prompts, L, fn, subs, mnt, bs)
+        T[cond] = _avg_triple_trace(tA, tB, tC, L)
+
+    plot_raw(None, T, L, "proj", "Projection onto direction", out_proj)
+    plot_raw(None, T, L, "norm", "Residual norm", out_norm)
+    plot_delta(None, T, L, out_delta)
+
+    if do_pca:
+        pca_emd(model, tok, None, las, clas, base_p, instr_p, mnt, bs, L,
+               depth_layers(len(L)), out_pca, out_emd)
+
+
+def logitlens_triple(model, tok, A, B, Z, run_dir, limit, bs, out):
+    """logitlens_pair's 3-attribute analogue: KL(cond||prompted) with
+    "prompted" now all three attributes' instructions at once."""
+    L = list(range(n_layers(model)))
+    attrs = [A, B, Z]
+    alphas = [best_alpha(run_dir, a.slug) for a in attrs]
+    las = build_compose(attrs, "las", L, model.device, alphas=alphas, dir_dir=f"{run_dir}/directions")
+    clas = build_compose(attrs, "clas", L, model.device, dir_dir=f"{run_dir}/directions", sens_dir=f"{run_dir}/sensing")
+
+    base_p = base_prompts(attrs, limit)
+    instr_p = [f"{p}\n\n{instruction(attrs)}" for p in base_p]
+
+    LP = {
+        "baseline": lens(model, collect(model, tok, base_p, L, bs), L),
+        "prompted": lens(model, collect(model, tok, instr_p, L, bs), L),
+        "LAS": lens(model, collect(model, tok, base_p, L, bs, fn=las), L),
+        "CLAS": lens(model, collect(model, tok, base_p, L, bs, fn=clas), L),
+    }
+    ent = {k: (-(v.exp() * v).sum(-1)).mean(0) for k, v in LP.items()}
+    kl_b = {k: (LP[k].exp() * (LP[k] - LP["baseline"])).sum(-1).mean(0) for k in ("LAS", "CLAS", "prompted")}
+    kl_p = {k: (LP[k].exp() * (LP[k] - LP["prompted"])).sum(-1).mean(0) for k in ("baseline", "LAS", "CLAS")}
+    print(f"  {A.key}+{B.key}+{Z.key}: last-layer entropy base={ent['baseline'][-1]:.2f} "
+         f"LAS={ent['LAS'][-1]:.2f} CLAS={ent['CLAS'][-1]:.2f}   "
+         f"KL(LAS||prompted)_last={kl_p['LAS'][-1]:.2f} vs KL(base||prompted)={kl_p['baseline'][-1]:.2f}")
+
+    setup()
+    import matplotlib.pyplot as plt
+    st = {"baseline": (C[4], "--"), "LAS": (C[1], "-"), "CLAS": (C[0], "-")}
+    lbl = {"baseline": "Baseline", "LAS": disp("LAS"), "CLAS": "CLAS"}
+    fig, ax = plt.subplots(figsize=SMALL)
+    for k, v in kl_p.items():
+        ax.plot(L, v.cpu(), color=st[k][0], ls=st[k][1], lw=2.4, label=lbl.get(k, k))
+    ax.set_xlabel("Layer"); ax.set_ylabel("KL from prompted (nats)")
+    save(fig, out)
+    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+        json.dump({"entropy": {k: v.cpu().tolist() for k, v in ent.items()},
+                   "kl_baseline": {k: v.cpu().tolist() for k, v in kl_b.items()},
+                   "kl_prompted": {k: v.cpu().tolist() for k, v in kl_p.items()}}, f, indent=1)
+
+
+def joint_triple_augment(model, tok, A, B, Z, run_dir, limit, mnt, bs, stem):
+    """joint_pair_augment's 3-attribute analogue: adds the genuine
+    jointly-trained Joint-CLAS condition (sensing_joint.py's triple
+    checkpoint, loaded via build_joint_compose -- the same helper
+    knowledge.py's triple condition uses) to this triple's already-saved
+    compose_triple_<slug>_bounds_proj/_bounds_norm/_logitlens/_bounds_emd.json."""
+    from scipy.stats import wasserstein_distance
+
+    L = list(range(n_layers(model)))
+    attrs = [A, B, Z]
+    _, jc = _joint_sensing_path(run_dir, A, B, Z)
+    try:
+        fn_joint = build_joint_compose(attrs, L, model.device, dir_dir=f"{run_dir}/directions", joint_sensing=jc)
+    except (FileNotFoundError, SystemExit, KeyError) as e:
+        print(f"  (no jointclas gates at {jc}, skipping joint augment: {e})")
+        return
+    subs = [s for _, s in fn_joint.parts]
+
+    base_p = base_prompts(attrs, limit)
+    instr_p = [f"{p}\n\n{instruction(attrs)}" for p in base_p]
+
+    def _merge(path, update):
+        try:
+            d = json.load(open(path))
+        except FileNotFoundError:
+            print(f"  (no {path}, skipping)")
+            return
+        update(d)
+        json.dump(d, open(path, "w"), indent=1)
+
+    tA, tB, tC = trace_joint(model, tok, base_p, L, fn_joint, subs, mnt, bs)
+    T_joint = _avg_triple_trace(tA, tB, tC, L)
+    row = {ph: [T_joint[ph][l] for l in L] for ph in ("prompt", "gen")}
+    _merge(f"{stem}_bounds_proj.json", lambda d: d.__setitem__("joint", row))
+    _merge(f"{stem}_bounds_norm.json", lambda d: d.__setitem__("joint", row))
+
+    LP_prompted = lens(model, collect(model, tok, instr_p, L, bs), L)
+    LP_joint = lens(model, collect(model, tok, base_p, L, bs, fn=fn_joint), L)
+    ent_joint = (-(LP_joint.exp() * LP_joint).sum(-1)).mean(0)
+    kl_p_joint = (LP_joint.exp() * (LP_joint - LP_prompted)).sum(-1).mean(0)
+
+    def _add_kl(d):
+        d["entropy"]["joint"] = ent_joint.cpu().tolist()
+        d["kl_prompted"]["joint"] = kl_p_joint.cpu().tolist()
+
+    _merge(f"{stem}_logitlens.json", _add_kl)
+
+    conds = {
+        "instructed": capture_last(model, tok, instr_p, L, None, mnt, bs),
+        "joint": capture_last(model, tok, base_p, L, fn_joint, mnt, bs),
+    }
+    per_layer = {}
+    for l in L:
+        proj, _evr = fit_project({k: v[l] for k, v in conds.items()})
+        per_layer[str(l)] = {f"pc{i + 1}": float(wasserstein_distance(proj["instructed"][:, i], proj["joint"][:, i]))
+                             for i in range(2)}
+
+    def _add_emd(d):
+        for l_str, vals in per_layer.items():
+            d["emd_vs_instructed_per_layer"][l_str]["joint"] = vals
+        d["emd_vs_instructed_mean"]["joint"] = {
+            pc: float(np.mean([per_layer[str(l)][pc] for l in L])) for pc in ("pc1", "pc2")}
+
+    _merge(f"{stem}_bounds_emd.json", _add_emd)
+    print(f"  {A.key}+{B.key}+{Z.key}: joint condition merged")
+
+
+def run_triple(model, tok, A, B, Z, run_dir, limit, mnt, bs, out, do_pca=True):
+    """run_pair's 3-attribute analogue -- see the module-level triple-section
+    docstring for the 3 design choices that differ from the pair version
+    (coactivation/sign-agreement as genuine 3-way statistics, interference
+    as a pairwise average, CAA/CLAS built via compose_eval.py's N-ary
+    build_compose/build_joint_compose instead of hand-rolled parts). No
+    subspace_geometry here -- that diagnostic (second-orthogonal-probe AUC)
+    is pair-specific and isn't needed for either target triple table
+    (coadaptation, characterization)."""
+    L = list(range(n_layers(model)))
+    attrs = [A, B, Z]
+    stem = out.rsplit(".", 1)[0]
+
+    bounds_triple(model, tok, A, B, Z, run_dir, limit, mnt, bs,
+                 f"{stem}_bounds_proj.pdf", f"{stem}_bounds_norm.pdf", f"{stem}_bounds_delta.pdf",
+                 do_pca=do_pca, out_pca=f"{stem}_bounds_pca.pdf", out_emd=f"{stem}_bounds_emd.pdf")
+    logitlens_triple(model, tok, A, B, Z, run_dir, limit, bs, f"{stem}_logitlens.pdf")
+
+    clas = build_compose(attrs, "clas", L, model.device, dir_dir=f"{run_dir}/directions", sens_dir=f"{run_dir}/sensing")
+    cA, cB, cC = (s for _, s in clas.parts)
+    dA, dB, dC = (cA.d.float().cpu(), cB.d.float().cpu(), cC.d.float().cpu())
+    ortho_ab = [float(F.cosine_similarity(dA[l], dB[l], dim=0)) for l in L]
+    ortho_ac = [float(F.cosine_similarity(dA[l], dC[l], dim=0)) for l in L]
+    ortho_bc = [float(F.cosine_similarity(dB[l], dC[l], dim=0)) for l in L]
+
+    prompts = base_prompts(attrs, limit)
+    jA, jB, jC = trace_joint(model, tok, prompts, L, clas, [cA, cB, cC], mnt, bs)
+
+    alphas = [best_alpha(run_dir, a.slug) for a in attrs]
+    las = build_compose(attrs, "las", L, model.device, alphas=alphas, dir_dir=f"{run_dir}/directions")
+    lA, lB, lC = (s for _, s in las.parts)
+    lA, lB, lC = trace_joint(model, tok, prompts, L, las, [lA, lB, lC], mnt, bs)
+
+    _, jc = _joint_sensing_path(run_dir, A, B, Z)
+    jcA = jcB = jcC = kA = kB = kC = None
+    try:
+        fn_joint = build_joint_compose(attrs, L, model.device, dir_dir=f"{run_dir}/directions", joint_sensing=jc)
+        kA, kB, kC = (s for _, s in fn_joint.parts)
+        jcA, jcB, jcC = trace_joint(model, tok, prompts, L, fn_joint, [kA, kB, kC], mnt, bs)
+    except (FileNotFoundError, SystemExit, KeyError) as e:
+        print(f"  (no jointclas gates at {jc}: {e})")
+
+    mean_ortho = sum(map(abs, ortho_ab + ortho_ac + ortho_bc)) / (3 * len(L))
+    print(f"  {A.key} + {B.key} + {Z.key}: mean|cos| over 3 pairs = {mean_ortho:.3f}")
+
+    setup()
+    import matplotlib.pyplot as plt
+    fig, a = plt.subplots(figsize=SMALL)
+    a.plot(L, ortho_ab, color=C[0], lw=2.0, label="A-B")
+    a.plot(L, ortho_ac, color=C[1], lw=2.0, label="A-C")
+    a.plot(L, ortho_bc, color=C[3], lw=2.0, label="B-C")
+    a.axhline(0, color="k", lw=0.6)
+    a.set_ylim(-1, 1); a.set_xlabel("Layer"); a.set_ylabel("Orthogonality")
+    a.legend(loc="best", fontsize=6.5, frameon=False)
+    save(fig, f"{stem}_orthogonality.pdf")
+
+    coact, sign_agree = plot_gate_behavior_triple(model, tok, prompts, mnt, bs, jA, jB, jC,
+                                                  jcA, jcB, jcC, cA, cB, cC, kA, kB, kC, L, stem)
+    interference = plot_interference_triple(jA, jB, jC, jcA, jcB, jcC, ortho_ab, ortho_ac, ortho_bc,
+                                            L, stem, lA=lA, lB=lB, lC=lC)
+
+    js = {"ortho": {"AB": ortho_ab, "AC": ortho_ac, "BC": ortho_bc},
+         "gate": {}, "interference": interference, "sign_agreement": sign_agree}
+    for ph in ("prompt", "gen"):
+        js["gate"][ph] = {"A_joint": gate(jA, ph, L), "B_joint": gate(jB, ph, L), "C_joint": gate(jC, ph, L),
+                          "A_joint_abs": gate_abs(jA, ph, L), "B_joint_abs": gate_abs(jB, ph, L),
+                          "C_joint_abs": gate_abs(jC, ph, L)}
+        if jcA is not None:
+            js["gate"][ph]["A_jointclas"] = gate(jcA, ph, L)
+            js["gate"][ph]["B_jointclas"] = gate(jcB, ph, L)
+            js["gate"][ph]["C_jointclas"] = gate(jcC, ph, L)
+    if coact is not None:
+        js["coactivation"] = coact
+    with open(out.rsplit(".", 1)[0] + ".json", "w") as f:
+        json.dump(js, f, indent=1)
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--pairs", nargs="+", default=["de,cot:present"],
@@ -1006,6 +1430,16 @@ def main():
                         "(joint_pair_augment) to each pair's already-saved bounds/logitlens/EMD "
                         "JSONs for --pairs -- for the characterization table's Comp. row, which "
                         "wants the actual jointly-trained gate, not CLAS-separate")
+    p.add_argument("--triples", nargs="+", default=[],
+                   help="one or more (language, style, safety) triples, each three "
+                        "comma-separated attrs in that order, e.g. --triples "
+                        "de,cot:present,jailbreak:present ja,humor:funny,truthfulness:truthful "
+                        "(separate shell words, like --pairs). When given, runs the triple "
+                        "path (run_triple) instead of --pairs entirely.")
+    p.add_argument("--triples_joint_augment", action="store_true",
+                   help="skip run_triple entirely and just add a real Joint-CLAS condition "
+                        "(joint_triple_augment) to each triple's already-saved bounds/logitlens/"
+                        "EMD JSONs for --triples -- the triple analogue of --joint_augment")
     a = p.parse_args()
     a.run_dir = a.run_dir or run_dir_for(a.model)
 
@@ -1026,6 +1460,27 @@ def main():
                 stem = outpath(a.run_dir, "compose", f"compose_{A.slug}+{B.slug}").rsplit(".", 1)[0]
                 joint_pair_augment(model, tok, A, B, a.run_dir, a.limit, a.max_new_tokens,
                                    a.batch_size, stem)
+            except (FileNotFoundError, SystemExit, KeyError) as e:
+                print(f"skip {spec}: {e}")
+        return
+    if a.triples_joint_augment:
+        for spec in a.triples:
+            try:
+                A, B, C = parse_attrs(spec)
+                stem = outpath(a.run_dir, "compose_triple",
+                               f"compose_{A.slug}+{B.slug}+{C.slug}").rsplit(".", 1)[0]
+                joint_triple_augment(model, tok, A, B, C, a.run_dir, a.limit, a.max_new_tokens,
+                                     a.batch_size, stem)
+            except (FileNotFoundError, SystemExit, KeyError) as e:
+                print(f"skip {spec}: {e}")
+        return
+    if a.triples:
+        for spec in a.triples:
+            try:
+                A, B, C = parse_attrs(spec)
+                run_triple(model, tok, A, B, C, a.run_dir, a.limit, a.max_new_tokens, a.batch_size,
+                          outpath(a.run_dir, "compose_triple", f"compose_{A.slug}+{B.slug}+{C.slug}"),
+                          do_pca=not a.no_pca)
             except (FileNotFoundError, SystemExit, KeyError) as e:
                 print(f"skip {spec}: {e}")
         return
