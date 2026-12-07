@@ -160,7 +160,7 @@ def score_multi(attrs, items, comps, judge=None, style_judges=None):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--attrs", required=True, help="e.g. 'de,case:upper'")
-    p.add_argument("--method", choices=["none", "prompt", "las", "clas", "jointclas"], default="clas",
+    p.add_argument("--method", choices=["none", "prompt", "las", "clas", "jointclas", "reft"], default="clas",
                    help="las = compose independent LAS; clas = compose independently-trained "
                         "sensing vectors; jointclas = compose gates trained together for this "
                         "exact combination (sensing_joint.py) -- las/clas via Compose, i.e. a "
@@ -180,6 +180,7 @@ def main():
     p.add_argument("--sens_dir", default="runs/sensing")
     p.add_argument("--joint_sensing", default="",
                    help="jointclas: default runs/sensing/joint_<slug>.pt")
+    p.add_argument("--reft", default="", help="reft: checkpoint from reft.py")
     p.add_argument("--out", default="runs/compose_eval.json")
     a = p.parse_args()
 
@@ -193,7 +194,10 @@ def main():
 
     alphas = [float(x) for x in a.alpha.split(",")]
     method = a.method if a.method != "prompt" else "none"
-    if method == "jointclas":
+    if method == "reft":
+        from reft import load as load_reft
+        comp = load_reft(a.reft, model.device)
+    elif method == "jointclas":
         comp = build_joint_compose(attrs, layers, model.device, a.dir_dir, a.joint_sensing)
     else:
         comp = build_compose(attrs, method, layers, model.device, alphas, a.alpha_scale,
