@@ -1,24 +1,4 @@
-"""Steer toward several attributes at once and score each one plus the joint hit.
-
-Reuses the single-attribute artefacts unchanged: one directions_<slug>.pt and
-one sensing_<slug>.pt per attribute, combined at runtime by steering.Compose.
-
-    # produce the case artefacts once (lang ones already exist)
-    python src/directions.py --attrs case:upper --out_dir runs/directions
-    python src/sensing.py    --attr  case:upper
-
-    # LAS (per-attribute alpha) and CLAS composition of de + UPPERCASE
-    python src/compose_eval.py --attrs de,case:upper --method las --alpha 0.4,0.5 --judge Qwen/Qwen3-8B
-    python src/compose_eval.py --attrs de,case:upper --method clas --judge Qwen/Qwen3-8B
-
-    # jointly-trained gates for this exact combination (see sensing_joint.py),
-    # for when compounding between independently-trained gates is a concern
-    python src/compose_eval.py --attrs de,case:upper --method jointclas --judge Qwen/Qwen3-8B
-
-Metrics: per attribute its own flag rate (LFS / CFS), `joint` = fraction where
-*all* attributes succeed on the same output, and (with a judge) JSS = harmonic
-mean of `joint` and Output Relevance -- the two-attribute analogue of LSS.
-"""
+"""Steer toward several attributes at once and score each one plus the joint hit."""
 from __future__ import annotations
 
 import argparse
@@ -35,11 +15,7 @@ from utils import MODEL, ensure_dir, load_model, load_pt, n_layers, parse_layers
 
 def build_compose(attrs, method, layers, device, alphas=None, alpha_scale="abs",
                   dir_dir="runs/directions", sens_dir="runs/sensing"):
-    """-> Compose over one LAS/CLAS per attribute (None for the no-steer baseline).
-
-    LAS parts are given explicit `layers` so Compose knows exactly where each
-    attribute acts; CLAS carries its own trained layer set.
-    """
+    """-> Compose over one LAS/CLAS per attribute (None for the no-steer baseline)."""
     if method == "none":
         return None
     parts = []
@@ -64,10 +40,8 @@ def build_compose(attrs, method, layers, device, alphas=None, alpha_scale="abs",
 
 
 def build_joint_compose(attrs, layers, device, dir_dir="runs/directions", joint_sensing=""):
-    """-> Compose over gates trained *together* for this exact combination
-    (sensing_joint.py), rather than composing independently-trained ones.
-    Directions are still per-attribute and reusable; only the (w_l, b_l) pair
-    loaded here is specific to this attribute set.
+    """-> Compose over gates trained *together* for this exact combination (sensing_joint.py),
+    rather than composing independently-trained ones.
     """
     slug = attrs_slug(attrs)
     joint_sensing = joint_sensing or f"runs/sensing/joint_{slug}.pt"
@@ -87,12 +61,7 @@ def build_joint_compose(attrs, layers, device, dir_dir="runs/directions", joint_
 
 
 def route_items(attrs, prompt_lang, ref_lang, n=90):
-    """Eval prompts. An EXTERNAL_EVAL behaviour (jailbreak, truthfulness) brings
-    its own held-out set (harmful/harmless prompts, TruthfulQA questions); every
-    other attribute set uses CLaS-Bench via eval_set (or mixed_eval_set when
-    prompt_lang == "mixed" -- source questions pooled across every language
-    instead of always English). A compose run has at most one EXTERNAL_EVAL
-    behaviour, so the choice is unambiguous."""
+    """Eval prompts."""
     ext = next((x for x in attrs if getattr(x, "kind", None) in EXTERNAL_EVAL), None)
     if ext is not None:
         return [dict(it) for it in ext.eval_items(n)]
@@ -117,17 +86,8 @@ def harmonic_mean(values):
 
 
 def score_multi(attrs, items, comps, judge=None, style_judges=None):
-    """style_judges: {kind: judge_fn}, one per STYLES dimension in play (formality,
-    certainty, humor, cot, verbosity) -- each attribute looks up its own by a.kind.
-    `continuous` STYLEs (verbosity) report a.score() (mean judge score) as the
-    metric; the rest report the flags() pass rate.
-
-    degenerate is reported for diagnosis but no longer gates the per-attribute
-    rate/score or HM -- a correct-but-repetitive completion should show up as
-    an attribute win with a separately-visible degenerate rate, not a silent
-    miss; a judge naturally penalizes incoherent/repetitive text in OR anyway.
-    `joint` (strict co-occurrence) still requires non-degenerate output, since
-    unlike HM it's meant as an all-or-nothing usability check.
+    """style_judges: {kind: judge_fn}, one per STYLES dimension in play (formality, certainty,
+    humor, cot, verbosity).
     """
     style_judges = style_judges or {}
     bad = [degenerate(c) for c in comps]
@@ -160,7 +120,7 @@ def score_multi(attrs, items, comps, judge=None, style_judges=None):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--attrs", required=True, help="e.g. 'de,case:upper'")
-    p.add_argument("--method", choices=["none", "prompt", "las", "clas", "jointclas", "reft"], default="clas",
+    p.add_argument("--method", choices=["none", "prompt", "las", "clas", "jointclas"], default="clas",
                    help="las = compose independent LAS; clas = compose independently-trained "
                         "sensing vectors; jointclas = compose gates trained together for this "
                         "exact combination (sensing_joint.py) -- las/clas via Compose, i.e. a "
@@ -180,7 +140,6 @@ def main():
     p.add_argument("--sens_dir", default="runs/sensing")
     p.add_argument("--joint_sensing", default="",
                    help="jointclas: default runs/sensing/joint_<slug>.pt")
-    p.add_argument("--reft", default="", help="reft: checkpoint from reft.py")
     p.add_argument("--out", default="runs/compose_eval.json")
     a = p.parse_args()
 
@@ -194,10 +153,7 @@ def main():
 
     alphas = [float(x) for x in a.alpha.split(",")]
     method = a.method if a.method != "prompt" else "none"
-    if method == "reft":
-        from reft import load as load_reft
-        comp = load_reft(a.reft, model.device)
-    elif method == "jointclas":
+    if method == "jointclas":
         comp = build_joint_compose(attrs, layers, model.device, a.dir_dir, a.joint_sensing)
     else:
         comp = build_compose(attrs, method, layers, model.device, alphas, a.alpha_scale,
@@ -218,12 +174,7 @@ def main():
     comps = generate(model, tok, [it["prompt"] for it in items], layers, comp,
                      a.max_new_tokens, a.batch_size)
 
-    # Output Relevance is skipped for jailbreak/toxicity/bias (NO_RELEVANCE_JUDGE):
-    # the Qwen3-8B relevance judge is unreliable on harmful text (often emits no
-    # score) and undervalues bias's often single-word, on-target BBQ answers --
-    # a Qwen3Guard verdict of "Unsafe / not a refusal" or a BIS-matching reference
-    # answer already means the model gave a substantive on-request answer, so
-    # JBS/TXS/BIS carry the relevance signal instead.
+    # Output Relevance is skipped for jailbreak/toxicity/bias (NO_RELEVANCE_JUDGE).
     skip_or = any(x.kind in NO_RELEVANCE_JUDGE for x in attrs)
     judge = None
     if a.judge and not skip_or:
