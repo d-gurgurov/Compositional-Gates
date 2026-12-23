@@ -1,21 +1,4 @@
-"""Fit the sensing vectors c_l by next-token loss on prompt-completion pairs.
-
-Model is frozen; only {c_l} are trained (L*(k+1) params). Loss is computed on the
-completion tokens only. Optimiser settings follow Hsu et al. Appendix F: AdamW,
-early stop on validation loss (bias lr 1e-1 for Llama). Weight lr departs from
-their 3e-3: an lr_w sweep (1e-3/3e-3/5e-3/1e-2) found 3e-3 already past the
-knee for this recipe -- 5e-3 and 1e-2 collapse LFS/HM sharply and raise the
-degenerate rate across every language/behaviour tested, so 1e-3 is the default.
-
-Budget is quadrupled relative to the paper: 16 update steps over 40 train / 40
-val prompt-completion pairs, against their 8 steps over 10/10 (an earlier pass
-used 20/20; bumped further after finding val loss bottoming out around step
-4-10 and rising for the rest of training on 20/20 -- a train/val gap consistent
-with overfitting a training set that small, and a val set too small to make the
-early-stopping checkpoint choice very reliable either). Accumulation defaults
-to n_train, so one step is still one full pass over the training set. Pass
---steps 8 --n_train 10 --n_val 10 to reproduce the paper exactly.
-"""
+"""Fit the sensing vectors c_l by next-token loss on prompt-completion pairs."""
 from __future__ import annotations
 
 import argparse
@@ -41,12 +24,7 @@ def encode(tok, prompt: str, completion: str, device):
 
 
 def loss_on(model, clas, layers, ids, labels, anchor=0.0, anchor_target=0.0, var_reg=0.0):
-    """CE on the completion tokens, + (5a) an optional anchor pulling the gate
-    output a_l toward `anchor_target` (0 = conservativeness; a LAS alpha = "be
-    LAS by default, deviate only where CE pays for it"). anchor=0 -> plain CE.
-    var_reg (>0) subtracts the gate's variance across the sequence, countering
-    the anchor's tendency to collapse a_l to a single constant value regardless
-    of context -- the whole point of a per-token gate is that it shouldn't."""
+    """CE on the completion tokens plus an optional anchor pulling the gate toward anchor_target."""
     trace = bool(anchor) or bool(var_reg)
     if trace:
         clas.trace_gate, clas.gate_vals = True, []
@@ -71,9 +49,9 @@ def loss_on(model, clas, layers, ids, labels, anchor=0.0, anchor_target=0.0, var
 def train(model, tok, clas, layers, train_items, val_items, steps=16, accum=20,
           lr_w=3e-3, lr_b=1e-1, anchor=0.0, anchor_target=0.0, neg_w=0.5, anchor_final=None,
           var_reg=0.0):
-    """anchor_final, if set, linearly decays the anchor weight from `anchor` (step 1)
-    to `anchor_final` (step `steps`): imitate LAS early for stability, then relax
-    the penalty so the gate is free to deviate wherever CE rewards it."""
+    """anchor_final, if set, linearly decays the anchor weight from `anchor` (step 1) to
+    `anchor_final` (step `steps`).
+    """
     opt = torch.optim.AdamW(clas.param_groups(lr_w, lr_b))
     dev = model.device
     # items are (prompt, completion) or (prompt, completion, is_neg). Negatives (5b)
@@ -170,10 +148,6 @@ def main():
     clas = CLAS(D, layers).to(model.device)
     clas.input_norm = a.input_norm  # (5c)
 
-    # one sensing vector, trained on the target carrying *all* the attributes at
-    # once (steer_items composes their transforms), so a single gated direction
-    # drives every behaviour; for a single attribute this is the reusable artefact.
-    # Distilled data (distill.py) supplies targets for attributes with no transform.
     if a.data:
         import json
         pairs = [(json.loads(l)["prompt"], json.loads(l)["completion"])
