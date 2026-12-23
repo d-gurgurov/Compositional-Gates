@@ -1,27 +1,4 @@
-"""Input-language generalization check: do the trained gates/vectors (single
-style-behaviour CLAS and the jointly-trained composition gates) still work
-when the user's own prompt is phrased in a language they never saw during
-training -- as opposed to --lang/the "respond in <language>" attribute,
-which is the OUTPUT language and already has its own held-out langs.
-
-Only the 3 CLaS-Bench-backed style behaviours (cot, formality, humor) are
-swept across every unseen input language -- jailbreak/truthfulness/bias/
-toxicity (EXTERNAL_EVAL) pull from their own fixed English-only corpora and
-ignore --prompt_lang entirely, so re-running them per language would just
-reproduce the same result 7x. Composition with these safety behaviours is
-still run (language is always one half of the pair), just once per model
-regardless of how many --prompt_lang values are given -- see the "safety
-composition" block in main().
-
-One model, one job: loads the model and the judge(s) once, then loops over
-every unseen input language given, running every single-behaviour and
-(trained-language, style-behaviour) composition pair under each, reusing
-compose_eval.py's own building blocks so results are directly comparable to
-the English-input numbers everywhere else.
-
-    python src/cross_lingual_eval.py --model meta-llama/Llama-3.1-8B-Instruct \
-        --run_dir runs/llama-3.1-8b-instruct --prompt_lang zh pt hi fr cs el no --limit 10
-"""
+"""Evaluate trained gates when the user prompt is written in an unseen input language."""
 from __future__ import annotations
 
 import argparse
@@ -61,14 +38,7 @@ def swept_alpha(run_dir, slug):
 
 
 def build_judges(attrs, items, judge_model):
-    """-> (relevance_judge_or_None, style_judges_dict). Mirrors compose_eval.py
-    main()'s own judge-selection branching exactly (NO_RELEVANCE_JUDGE/
-    GUARD_JUDGED/REFERENCE_JUDGED) so a safety attribute (jailbreak/
-    truthfulness/bias/toxicity) gets the judge type it actually needs --
-    Qwen3Guard for jailbreak/toxicity, a reference-answer judge for
-    truthfulness/bias -- not the plain style judge a cot/formality/humor pole
-    uses. Rebuilt fresh per call (cheap: judge.py's _load() is memoized by
-    model_id, so no model is ever reloaded)."""
+    """-> (relevance_judge_or_None, style_judges_dict)."""
     from judge import make_judge, make_style_judge
     skip_or = any(x.kind in NO_RELEVANCE_JUDGE for x in attrs)
     judge = None if skip_or else make_judge(judge_model)
@@ -167,11 +137,6 @@ def main():
 
         print(f"done: {out_dir}/")
 
-    # Safety composition (jailbreak/truthfulness/bias/toxicity): language is
-    # always one half of the pair, but route_items ignores --prompt_lang for
-    # these EXTERNAL_EVAL kinds entirely (fixed English corpus), so this runs
-    # exactly once per model -- outside the per-prompt_lang loop above -- not
-    # once per unseen input language.
     spoles = safety_poles()
     safety_out_dir = a.out_dir or f"{a.run_dir}/cross_lingual/safety"
     print(f"===== safety composition ({len(TRAINED_LANGS)} langs x {len(spoles)} poles), run once =====")
