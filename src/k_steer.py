@@ -1,40 +1,4 @@
-"""K-Steering baseline (Oozeer et al. 2025, "Beyond Linear Steering: Unified
-Multi-Attribute Control for Language Models", EMNLP Findings): a single
-non-linear multi-label classifier trained on residual activations, steered by
-following its logit gradients at inference (Algorithm 1 in the paper), instead
-of composing independent per-attribute vectors (steering.Compose). A single
-attribute has no cross-attribute interference to resolve, so this baseline is
-only meaningful for --attrs with >= 2 entries -- see compose_eval.py for the
-single-attribute path (evaluate.py).
-
-Classifier (paper Section 3): MLP d_model -> 256 -> 256 -> K, ReLU, one output
-unit per attribute in the combo. The paper trains it on a single K-way dataset
-where every example carries all K labels at once (TONEBANK/DEBATEMIX); this
-repo's attributes have no such joint dataset, only each attribute's own pos/neg
-probe contrast (attributes.py, the same one directions.py uses). Training is
-therefore a masked multi-label BCE: an example only supervises its own
-attribute's output unit, every other unit is masked out of its loss.
-
-Steering (Algorithm 1, generalized): a_{k+1} = a_k + sum_i alpha_i * u_i(a_k)
-(target) - sum_j alpha_j * u_j(a_k) (avoid), where u_i is attribute i's own
-logit gradient at a_k, unit-normalized, decayed by decay^k over multiple steps.
-The paper uses one flat, un-normalized alpha shared by every target/avoid
-logit and calibrates it per attribute-combination with its own binary search;
-a raw classifier gradient has an arbitrary, largely attribute-specific scale
-that shrinks toward zero wherever the classifier is confident (most places,
-once well trained), so a shared alpha applied to the combined raw gradient
-mostly does nothing. Normalizing each attribute's gradient first makes alpha
-mean the same thing it does for LAS -- a literal residual-stream magnitude --
-so each attribute can reuse the alpha sweep_las.py already tuned for it
-(--alpha, same single-value-or-one-per-attribute convention as
-compose_eval.py's LAS --alpha) instead of a separate binary search. Applied
-independently at every layer in --layers with the same classifier (paper
-Section 6, "multi-layer K-Steering"), matching how LAS/CLAS already act across
-every layer here rather than the paper's single-layer default. Needs a locally
-re-enabled autograd graph, since generation runs under torch.no_grad().
-
-    python src/k_steer.py --attrs de,humor:funny --alpha 0.5,0.25 --judge Qwen/Qwen3-8B --out runs/.../k-steer.json
-"""
+"""K-Steering baseline (Oozeer et al., 2025): steer along multi-label classifier gradients."""
 from __future__ import annotations
 
 import argparse
@@ -64,14 +28,7 @@ class KSteerClassifier(nn.Module):
 
 def train_classifier(model, tok, attrs, layer, n_probe=200, batch_size=70,
                      epochs=30, seed=0):
-    """One MLP over the union of every attribute's own pos/neg probe contrast.
-
-    Attribute i's activations fill column i of the label matrix with a binary
-    0/1 and every other column with NaN, so its examples never contribute
-    gradient to another attribute's unit. Reports held-out (last 20% per
-    attribute) accuracy as a diagnostic only -- nothing is gated on it, matching
-    the paper's "sufficient for high accuracy" rather than an early-stop target.
-    """
+    """One MLP over the union of every attribute's own pos/neg probe contrast."""
     g = torch.Generator().manual_seed(seed)
     train_x, train_y, val_x, val_y = [], [], [], []
     for i, a in enumerate(attrs):
@@ -105,12 +62,7 @@ def train_classifier(model, tok, attrs, layer, n_probe=200, batch_size=70,
 
 
 class KSteer:
-    """Algorithm 1 as a BlockIntervention fn(idx, h) -> steered h.
-
-    target/avoid are output-unit indices into clf; target_alphas/avoid_alphas
-    give each one's own weight (see module docstring) instead of Algorithm 1's
-    single flat alpha.
-    """
+    """Algorithm 1 as a BlockIntervention fn(idx, h) -> steered h."""
 
     def __init__(self, clf, target, target_alphas, avoid, avoid_alphas, steps=1, decay=1.0):
         self.clf, self.target, self.avoid = clf, target, avoid
@@ -119,15 +71,7 @@ class KSteer:
         self.steps, self.decay = steps, decay
 
     def forward(self, idx, h):
-        """Per-attribute steepest ascent/descent: each attribute's raw logit
-        gradient is unit-normalized before being scaled by its own alpha, so
-        alpha means the same physical residual-stream magnitude it does for
-        LAS (h += alpha * unit_direction) -- a raw, un-normalized classifier
-        gradient has an arbitrary scale that shrinks toward zero wherever the
-        classifier is confident, which is most places once it's well trained,
-        so a LAS-sized alpha applied to it directly barely moves the
-        activation at all.
-        """
+        """Per-attribute ascent/descent along unit-normalized logit gradients, scaled by alpha."""
         dtype, eps = h.dtype, 1e-6
         with torch.enable_grad():
             a = h.detach().float().requires_grad_(True)
