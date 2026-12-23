@@ -1,65 +1,4 @@
-"""Aggregate/quantified summaries of bounds.py, logitlens.py, contextual.py and
-position.py -- purely post-hoc over their already-saved JSON/pt output (no
-model, no GPU, except --contextual which reads single/alphas/*.pt and so
-needs torch). One LaTeX table (and, for --contextual, one plot) per call;
-run once per model.
-
-Design choices (see each function's docstring for the exact definition):
-  bounds:      gen-tokens only, LAS/CLAS vs. the *instructed* (prompted)
-               condition -- not vs. baseline, since the question here is
-               "how far is steering from just asking?", not from doing
-               nothing. Both the signed mean-over-layers Delta and the
-               mean-|Delta| (which doesn't let sign flips across depth
-               cancel out) are reported.
-  logitlens:   KL(.||prompted) per condition, mean-over-layers and
-               last-layer, plus how much steering *reduces* that KL versus
-               baseline (baseline_KL - cond_KL; positive = steering moved
-               closer to the prompted model than doing nothing did).
-  contextual:  CLAS's per-example spread (p95-p5 of the gen-phase gate) at
-               4 evenly-spaced depths, for every behaviour on one plot --
-               LAS has zero spread by construction (a single tuned scalar),
-               so that spread *is* the adaptive-vs-constant story. Also
-               shown relative to |LAS's own alpha|, so it reads in the same
-               units as the constant it stands in for.
-  position:    from the one fixed-example heatmap: mean CLAS gate over the
-               prompt region vs. the generated region, their difference,
-               the overall range, and the gate's correlation with position
-               index within the generated region (a drift indicator).
-  emd:         bounds.py's own per-attribute EMD-vs-instructed JSON
-               (bounds_<slug>_emd.json), just collected into one table.
-  summary:     one compact CAA-vs-CLAS table combining bounds' proj metric,
-               logitlens' KL, and emd's PC1/PC2 mean -- needs bounds,
-               logitlens and emd already run for this run_dir (reads their
-               table_*.json dumps, doesn't recompute).
-  compose:     the compose.py analogue of summary -- no baseline/CAA/CLAS
-               triple here, so instead: direction orthogonality and probe
-               entanglement (margin drop), plus gate coactivation for
-               separately-trained-then-added vs. jointly-trained gates, each
-               averaged over every tested (language, behaviour) pair. Reads
-               mech/compose/compose_*.json directly (no other table needed
-               first).
-  compose_bounds/compose_logitlens/compose_emd/compose_summary:
-               the bounds/logitlens/emd/summary quadruple above, but for
-               mech/compose.py's bounds_pair/logitlens_pair instead of
-               bounds.py/logitlens.py directly -- composed (language,
-               behaviour) pairs (CAA/CLAS each the two single-attribute
-               modules summed) instead of single attributes, otherwise the
-               same definitions and same reading order (run compose_bounds,
-               compose_logitlens[_from_layer] and compose_emd before
-               compose_summary).
-
-    python src/mech/tables.py bounds     --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py logitlens  --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py contextual --run_dir runs/llama-3.2-3b-instruct --model meta-llama/Llama-3.2-3B-Instruct
-    python src/mech/tables.py position   --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py emd        --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py summary    --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py compose    --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py compose_bounds    --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py compose_logitlens --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py compose_emd       --run_dir runs/llama-3.2-3b-instruct
-    python src/mech/tables.py compose_summary   --run_dir runs/llama-3.2-3b-instruct --from_layer 23
-"""
+"""Post-hoc aggregate tables over the saved mech JSONs."""
 from __future__ import annotations
 
 import argparse
@@ -76,8 +15,9 @@ from mech._style import outpath  # noqa: E402
 
 
 def _slugs(run_dir, exp, suffix):
-    """attribute slugs with a saved <exp>/<name>_<slug><suffix>.json under this run_dir,
-    in the order the files sort (attribute-name order)."""
+    """attribute slugs with a saved <exp>/<name>_<slug><suffix>.json under this run_dir, in the
+    order the files sort (attribute-name order).
+    """
     pat = f"{run_dir}/mech/{exp}/{exp}_*{suffix}.json"
     out = []
     for f in sorted(glob.glob(pat)):
@@ -88,11 +28,7 @@ def _slugs(run_dir, exp, suffix):
 
 
 def _triple_slugs(run_dir, suffix):
-    """_slugs' triple analogue -- mech/compose.py's --triples CLI writes
-    compose_<slug><suffix>.json (filename prefix "compose_", not
-    "compose_triple_") into the mech/compose_triple/ directory, so this
-    can't reuse _slugs(run_dir, "compose_triple", suffix) (that would glob
-    for a "compose_triple_*" filename prefix, matching nothing)."""
+    """_slugs' triple analogue."""
     pat = f"{run_dir}/mech/compose_triple/compose_*{suffix}.json"
     out = []
     for f in sorted(glob.glob(pat)):
@@ -110,9 +46,7 @@ def _numeric(cell):
 
 
 def _average_row(rows, label="\\textbf{Average}"):
-    """Column-wise mean over every row's numeric cells (column 0, the row
-    label, is skipped); a non-numeric cell (e.g. "--") is skipped for that
-    column rather than breaking the average."""
+    """Column-wise mean over every row's numeric cells (column 0, the row label, is skipped)."""
     if not rows:
         return None
     ncols = len(rows[0])
@@ -150,9 +84,6 @@ def bounds_table(run_dir):
         if "instructed" not in d:
             continue
         cell = {}
-        # "baseline" here means baseline vs. instructed -- the natural,
-        # no-steering gap, computed for table_summary's reference column
-        # (not shown in this table's own columns, to avoid bloating it further).
         for cond in ("baseline", "LAS", "CLAS"):
             for metric in ("proj", "norm"):
                 delta = np.array([d[cond]["gen"][i][metric] - d["instructed"]["gen"][i][metric]
@@ -201,19 +132,14 @@ def bounds_table(run_dir):
                          "asking, regardless of which direction that shift went.")
 
 
-# ------------------------------------------------------------------------- logitlens
-# Excluded: the aligned model refuses the instructed/prompted condition itself for
-# these two, so "prompted" never actually exhibits the attribute and is a bad
-# anchor for KL(.||prompted) -- a low KL there would misleadingly look like success.
 _LOGITLENS_EXCLUDE = {"toxicity_toxic", "jailbreak_present"}
 
 
 def logitlens_table(run_dir, from_layer=0):
-    """from_layer>0: average KL over layers[from_layer:] instead of every
-    layer, to check whether a pattern seen in the all-layer average is
-    early-layer noise or holds in the later, more output-relevant layers.
-    Writes table_logitlens_from{N}.tex/.json alongside (not instead of) the
-    all-layer table."""
+    """from_layer>0: average KL over layers[from_layer:] instead of every layer, to check whether a
+    pattern seen in the all-layer average is early-layer noise or holds in the later, more
+    output-relevant layers.
+    """
     suffix = f"_from{from_layer}" if from_layer else ""
     rows = []
     for slug in _slugs(run_dir, "logitlens", ""):
@@ -263,9 +189,6 @@ def logitlens_table(run_dir, from_layer=0):
     with open(f"{run_dir}/mech/logitlens/table_logitlens{suffix}.json", "w") as f:
         json.dump({s: c for s, c in rows}, f, indent=1)
 
-    # second, compact table: the size of the reduction, averaged over every attribute,
-    # taking |value| first so an attribute where steering moved the wrong way doesn't
-    # cancel against one where it moved the right way and hide both effects
     header2 = ["Metric", "CAA", "CLAS"]
     body2 = [["KL (mean over layers)"] + [f"{np.mean([c[f'{cond}_mean'] for _, c in rows]):.2f}" for cond in ("LAS", "CLAS")],
              ["$|\\Delta|$ vs. baseline"] + [f"{np.mean([abs(c[f'{cond}_red_mean']) for _, c in rows]):.2f}" for cond in ("LAS", "CLAS")]]
@@ -422,12 +345,7 @@ _EMD_NA = {"pc1": float("nan"), "pc2": float("nan")}
 
 
 def _emd_header_body(rows, key_fn):
-    """rows: [(slug, per_condition_emd_dict), ...]; key_fn picks the value
-    (either the pre-computed mean, or one specific layer's entry) out of
-    each condition's dict. Baseline-vs-instructed is included as a
-    reference-scale column group: the natural, no-steering gap, so CAA/CLAS's
-    own distance from instructed can be read relative to it, not in a
-    vacuum."""
+    """rows: [(slug, per_condition_emd_dict), ...]."""
     header = ["Attribute", "EMD PC1 (base)", "EMD PC2 (base)",
               "EMD PC1 (CAA)", "EMD PC2 (CAA)", "EMD PC1 (CLAS)", "EMD PC2 (CLAS)"]
     body = []
@@ -479,16 +397,9 @@ def emd_table(run_dir):
 
 # ---------------------------------------------------------------------------- summary
 def summary_table(run_dir, kl_from_layer=None):
-    """One compact table combining the headline number from each of bounds
-    (proj only), logitlens, and emd -- each already averaged over layers by
-    its own table function, here just averaged again over every attribute.
-    Reads the three tables' own JSON dumps, so run `bounds`, `logitlens` and
-    `emd` for this run_dir first. kl_from_layer, if given (e.g. n_layers-5 for
-    the last 5 layers), reads the KL row from table_logitlens_from{kl_from_layer}.json
-    (run `logitlens --from_layer` first) instead of the all-layer one -- logit
-    lens is more calibrated close to the actual output, so this is the more
-    trustworthy KL reading, and replaces the all-layer one rather than sitting
-    alongside it."""
+    """One compact table combining the headline number from each of bounds (proj only), logitlens,
+    and emd.
+    """
     kl_name = f"table_logitlens_from{kl_from_layer}.json" if kl_from_layer is not None else "table_logitlens.json"
     paths = {"proj": f"{run_dir}/mech/bounds/table_bounds.json",
              "kl": f"{run_dir}/mech/logitlens/{kl_name}",
@@ -546,22 +457,7 @@ def summary_table(run_dir, kl_from_layer=None):
 
 
 def compose_gate_bar(run_dir, pairs, sign_sep, sign_joint, coact_sep, coact_joint):
-    """One figure, two side-by-side panels, separate (independently-trained
-    gates simply composed) vs. joint (trained together): sign agreement
-    (fraction of layers where the two gates don't actively oppose each
-    other -- 1.0 = never fighting) and mean|coactivation| (|A's gate x B's
-    gate|, how hard both fire at once regardless of sign). Two panels, not
-    one shared axis, because the two live on different scales (sign
-    agreement is a bounded [0,1] fraction; coactivation is an unbounded
-    magnitude) -- forcing them onto one y-axis would make one unreadable.
-    Unlike the interference-ratio family (plot_interference/
-    plot_h_interference), this doesn't ask "how much does the combined push/
-    activation shift shrink" -- it asks how the gates *themselves* changed
-    under joint training: do they stop opposing each other, and do they end
-    up firing harder or softer together. Both already computed by run_pair
-    (plot_gate_behavior, compose_<pair>_gate_behavior_{ph}.pdf); this is
-    just the "at a glance across behaviours" cross-pair summary that
-    per-pair plot doesn't have."""
+    """Separate vs. joint gates side by side: sign agreement and coactivation."""
     from mech._style import C, save, setup
     setup()
     import matplotlib.pyplot as plt
@@ -597,11 +493,10 @@ def compose_gate_bar(run_dir, pairs, sign_sep, sign_joint, coact_sep, coact_join
 
 
 def compose_interference_bar(run_dir, pairs, caa, sep, joint):
-    """Grouped bar chart: the interference ratio (mean over layers, generated
-    tokens), CAA vs. CLAS-separate vs. Joint-CLAS, one group per tested
-    (language, behaviour) pair plus a trailing Average group -- the "at a
-    glance across behaviours" companion to the per-pair line plots
-    (compose_<pair>_interference_gen.pdf), which only show one pair each."""
+    """Grouped bar chart: the interference ratio (mean over layers, generated tokens), CAA vs.
+    CLAS-separate vs. Joint-CLAS, one group per tested (language, behaviour) pair plus a
+    trailing Average group.
+    """
     from mech._style import C, save, setup
     setup()
     import matplotlib.pyplot as plt
@@ -637,22 +532,10 @@ def compose_interference_bar(run_dir, pairs, caa, sep, joint):
 # --------------------------------------------------------------------------- compose
 def compose_table(run_dir):
     """Aggregate compose.py's per-pair outputs (mech/compose/compose_<pair>.json,
-    compose_subspace_<pair>.json) into one compact table, averaged over every
-    tested (language, behaviour) pair -- the compose analogue of summary_table.
-    Composition has no baseline/CAA/CLAS triple, so this reports two separate
-    stories instead: (1) representation geometry -- direction orthogonality and
-    probe entanglement (the margin drop from subspace_geometry, a ceiling-free
-    companion to AUC -- see mech/compose.py's margin()), both properties of the
-    directions themselves, independent of how any gate was trained; (2) gate
-    composition behaviour -- mean coactivation (A's gate x B's gate, generated
-    tokens) for independently-trained gates simply added together (separate)
-    vs. gates trained together from the start (joint), over the subset of
-    pairs that have a joint-trained checkpoint on disk."""
+    compose_subspace_<pair>.json) into one compact table, averaged over every tested (language,
+    behaviour) pair.
+    """
     comp_dir = f"{run_dir}/mech/compose"
-    # bounds_pair/logitlens_pair also write compose_<pair>_bounds_*.json and
-    # compose_<pair>_logitlens.json next to the exact per-pair summary file
-    # this function wants -- skip those (and compose_subspace_<pair>.json)
-    # rather than matching the bare "compose_*.json" glob too broadly.
     _skip_suffixes = ("_bounds_proj", "_bounds_norm", "_bounds_delta", "_bounds_pca",
                       "_bounds_emd", "_logitlens")
     pair_files = sorted(f for f in glob.glob(f"{comp_dir}/compose_*.json")
@@ -749,20 +632,10 @@ def compose_table(run_dir):
     print(f"compose_table: {len(pairs)} pairs ({n_jc} with joint-trained checkpoints)")
 
 
-# ----------------------------------------------------------------- compose bounds/logitlens/emd
-# Same three quantities as bounds/logitlens/emd above (Proj., KL, EMD), but for
-# mech/compose.py's bounds_pair/logitlens_pair -- composed (language, behaviour)
-# pairs instead of single attributes. Reads compose_<pair>_bounds_proj.json /
-# compose_<pair>_logitlens.json / compose_<pair>_bounds_emd.json (mech/compose/,
-# same JSON schema as the single-attribute versions -- bounds_pair/logitlens_pair
-# call the exact same plot_raw/plot_delta/pca_emd/lens code), so these functions
-# are otherwise identical to bounds_table/logitlens_table/emd_table/summary_table,
-# just pointed at "compose" instead of "bounds"/"logitlens" and labeled by pair.
 def _pair_excluded(slug):
-    """A pair is excluded from logitlens the same way a single attribute is
-    (see _LOGITLENS_EXCLUDE) if either of its two members is one of the
-    excluded ones -- the prompted/instructed condition refuses for that
-    member regardless of which attribute it's paired with."""
+    """A pair is excluded from logitlens the same way a single attribute is (see
+    _LOGITLENS_EXCLUDE) if either of its two members is one of the excluded ones.
+    """
     parts = slug.split("+")
     return any(p in _LOGITLENS_EXCLUDE for p in parts)
 
@@ -880,12 +753,7 @@ def compose_emd_table(run_dir):
 
 
 def compose_summary_table(run_dir, kl_from_layer=None):
-    """Composed analogue of summary_table -- same 3 rows (Proj./KL/EMD), same
-    Baseline/CAA/CLAS columns, reading table_compose_bounds/logitlens/emd's own
-    JSON dumps (run compose_bounds/compose_logitlens/compose_emd for this
-    run_dir first). kl_from_layer works exactly as in summary_table: it
-    replaces the all-layer KL row with the last-k-layers reading rather than
-    adding a second row."""
+    """Composed analogue of summary_table."""
     kl_name = f"table_compose_logitlens_from{kl_from_layer}.json" if kl_from_layer is not None else "table_compose_logitlens.json"
     paths = {"proj": f"{run_dir}/mech/compose/table_compose_bounds.json",
              "kl": f"{run_dir}/mech/compose/{kl_name}",
@@ -906,11 +774,6 @@ def compose_summary_table(run_dir, kl_from_layer=None):
 
     kl_label = (f"KL($\\cdot\\Vert$prompted), layers $\\geq${kl_from_layer}"
                if kl_from_layer is not None else "KL($\\cdot\\Vert$prompted)")
-    # "(J)CLAS" column: the actual jointly-trained gate (mech/compose.py's
-    # joint_pair_augment, reading sensing_joint.py's checkpoint) where a pair
-    # has one, falling back to CLAS-separate for any pair that doesn't --
-    # NOT the same condition as table_compose_bounds.tex's own "CLAS" column,
-    # which stays CLAS-separate throughout (see that table's caption).
     rows = [
         ("Proj. $\\overline{|\\Delta|}$ vs. instr.",
          avg(proj, lambda c: c["baseline_proj_absmean"]),
@@ -943,25 +806,8 @@ def compose_summary_table(run_dir, kl_from_layer=None):
                   f, indent=1)
 
 
-# ----------------------------------------------------------------- triples (language + style + safety)
-#
-# Same 5 aggregate views as the pair versions above (compose_table,
-# compose_bounds_table, compose_logitlens_table, compose_emd_table,
-# compose_summary_table), reading mech/compose.py's --triples output instead
-# of --pairs. Kept as separate functions (not a shared N-ary implementation)
-# to match mech/compose.py's own triple-specific code; reads mech/compose_triple/
-# instead of mech/compose/ so a triple's 2 "+" separators in its slug never
-# collide with the pair glob (which would otherwise also match a triple file,
-# silently polluting the pair averages with 3-attribute data).
-
-
 def compose_table_triple(run_dir):
-    """compose_table's triple analogue -- aggregates mech/compose.py's
-    --triples output (mech/compose_triple/compose_<triple>.json) instead of
-    --pairs'. Gate coactivation/sign agreement are the genuine 3-way
-    statistics mech/compose.py's coactivate3/sign_agreement3 compute (not 3
-    pairwise numbers); interference is the pairwise-averaged ratio
-    plot_interference_triple already computed."""
+    """compose_table's triple analogue."""
     comp_dir = f"{run_dir}/mech/compose_triple"
     _skip_suffixes = ("_bounds_proj", "_bounds_norm", "_bounds_delta", "_bounds_pca",
                       "_bounds_emd", "_logitlens")
@@ -1158,9 +1004,7 @@ def compose_emd_table_triple(run_dir):
 
 
 def compose_summary_table_triple(run_dir, kl_from_layer=None):
-    """compose_summary_table's triple analogue -- same 3 rows (Proj./KL/EMD),
-    same Baseline/CAA/(J)CLAS columns, reading table_compose_triple_bounds/
-    logitlens/emd's own JSON dumps."""
+    """compose_summary_table's triple analogue."""
     kl_name = (f"table_compose_triple_logitlens_from{kl_from_layer}.json" if kl_from_layer is not None
               else "table_compose_triple_logitlens.json")
     paths = {"proj": f"{run_dir}/mech/compose_triple/table_compose_triple_bounds.json",
