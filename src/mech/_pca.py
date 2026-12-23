@@ -1,13 +1,4 @@
-"""Shared 2D-projection-scatter-plus-density-contour plot: several labelled
-groups of high-dimensional points, projected onto one shared 2D basis fit
-jointly across all of them (PCA, or t-SNE for a possibly more separated
-view -- t-SNE has no linear "explained variance" and no true fit/transform
-split, but fitting it once on every group pooled together and slicing the
-single joint embedding back out per group is the direct analogue of what
-fit_project already does for PCA, and needs no new data). Used by
-direction_norms.py (positive vs. negative probe activations) and bounds.py
-(baseline/instructed/LAS/CLAS generated-token representations).
-"""
+"""Shared 2D projection (PCA or t-SNE) scatter with density contours."""
 from __future__ import annotations
 
 import numpy as np
@@ -15,8 +6,7 @@ from sklearn.decomposition import PCA
 
 
 def fit_project(groups):
-    """groups: {label: (N_g, d) array}. -> ({label: (N_g, 2) array}, explained_variance_ratio),
-    fit on the pooled points."""
+    """groups: {label: (N_g, d) array}."""
     labels = list(groups)
     pooled = np.concatenate([groups[k] for k in labels], axis=0)
     pca = PCA(n_components=2)
@@ -25,8 +15,7 @@ def fit_project(groups):
 
 
 def fit_project_tsne(groups, perplexity=30, seed=0):
-    """Same shape as fit_project, but t-SNE instead of PCA -> ({label: (N_g, 2)}, None)
-    (t-SNE axes have no variance-explained interpretation, so evr is None)."""
+    """Same as fit_project, but with t-SNE instead of PCA."""
     from sklearn.manifold import TSNE
     labels = list(groups)
     pooled = np.concatenate([groups[k] for k in labels], axis=0)
@@ -45,9 +34,7 @@ def _slice_back(proj, groups, labels):
 
 
 def depth_layers(n_layers, fracs=(0.25, 0.5, 0.75)):
-    """3 representative depths (early, middle, late) as actual layer indices --
-    shared by bounds.py and direction_norms.py so both plot the same 3 depths
-    the same way."""
+    """3 representative depths (early, middle, late) as actual layer indices."""
     return [round(f * (n_layers - 1)) for f in fracs]
 
 
@@ -64,14 +51,7 @@ def _kde_grid(xy, xlim, ylim, n=80):
 
 
 def _hdr_level(Z, mass=0.5):
-    """The one density level whose super-level set holds `mass` of the total
-    probability -- a proper highest-density-region contour, not an
-    arbitrary auto-picked level. `ax.contour(Z, levels=N)` instead spaces N
-    levels evenly across Z's raw min-max range, which is scale-dependent: on
-    a peaked KDE surface that lands on whatever value happens to fall in
-    that range, giving a tiny ring near the peak for one class and a huge
-    one near the tail for another -- not a consistent "boundary of the
-    distribution" across panels or classes."""
+    """The one density level whose super-level set holds `mass` of the total probability."""
     z = np.sort(Z.ravel())[::-1]
     cum = np.cumsum(z)
     cum /= cum[-1]
@@ -80,16 +60,7 @@ def _hdr_level(Z, mass=0.5):
 
 
 def scatter_contour(ax, proj, colors, evr=None, labels=None, legend=True):
-    """proj: {label: (N,2)}, colors: {label: mpl colour}. Scatter + a single
-    KDE contour ring per group (one boundary each, not several nested
-    levels), on a shared 2D axis. No title -- these are meant to sit side by
-    side in a paper figure, where the layout/caption (or the filename, for a
-    plot split into one file per panel) says what each one is. Axes are
-    labelled just "PC1"/"PC2" (evr not given is a t-SNE) -- the fitted
-    axis's own units aren't meaningful enough here to caption with percent
-    variance. `labels` optionally renames a key for the legend only (e.g.
-    "LAS" -> "CAA") without touching `proj`/`colors`' own keys. `legend=False`
-    for a panel that will sit next to another one that already carries it."""
+    """proj: {label: (N,2)}, colors: {label: mpl colour}."""
     labels = labels or {}
     all_xy = np.concatenate(list(proj.values()), axis=0)
     pad = 0.08 * (all_xy.max(0) - all_xy.min(0) + 1e-9)
