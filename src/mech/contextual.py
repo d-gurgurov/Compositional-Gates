@@ -1,8 +1,4 @@
-"""Constant or contextual? Per attribute: CLAS's gate a_l (gen bold, prompt
-dotted, band = p5-p95) vs. LAS's fixed alpha by layer.
-
-    python src/mech/contextual.py --attrs de,cot:present,humor:funny
-"""
+"""CLAS gate a_l versus the constant LAS alpha, per layer."""
 from __future__ import annotations
 
 import argparse
