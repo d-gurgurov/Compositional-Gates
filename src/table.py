@@ -1,11 +1,4 @@
-"""Comparison table: prompting baseline vs best constant alpha (LAS) vs CLAS.
-
-Reads the eval JSONs written by evaluate.py and emits the same table as CSV
-(long form, for further analysis), Markdown (to read) and LaTeX booktabs (to
-paste into the paper).
-
-    python src/table.py --langs de,ja,ru,it,es,ko,ar,pl
-"""
+"""Comparison table: prompting baseline vs best constant alpha (LAS) vs CLAS."""
 from __future__ import annotations
 
 import argparse
@@ -104,12 +97,7 @@ def latex(rows, langs, labels, metric="LSS", model_name=""):
 
 
 def transfer_matrix(eval_dir: Path, langs, metric="LSS"):
-    """rows = language whose sensing vectors are used, cols = evaluation language.
-
-    The diagonal is the matched case (clas.json); off-diagonal entries come from
-    transfer_from_<src>.json. Directions d_l always belong to the column language;
-    only c_l is transferred.
-    """
+    """rows = language whose sensing vectors are used, cols = evaluation language."""
     m = {src: {tgt: None for tgt in langs} for src in langs}
     for tgt in langs:
         for src in langs:
