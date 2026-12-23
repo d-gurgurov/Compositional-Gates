@@ -1,23 +1,4 @@
-"""Manifold view of compositional steering: when we steer toward A and B jointly,
-where does the last-token activation land relative to where genuinely *prompted*
-A / B / A+B text lives?
-
-Per layer, last-token activations over the probe prompts:
-  natural:  base | promptA | promptB | promptAB   (question + instruction(...))
-  steered:  steerA | steerB | steerAB (Compose)   (plain question + CLAS)
-
-Curves over layers (distances as a fraction of ||promptAB - base||):
-  to_genuine = ||steerAB - promptAB||               reaches the real joint rep?
-  to_vecsum  = ||steerAB - (steerA + steerB - base)||   ...or the linear-sum guess?
-  knn_ratio  = mean kNN distance of steered points to the natural cloud, over the
-               natural cloud's own kNN distance -- >1 => a sparser, off-manifold region
-  a, b       = coords of (steerAB - base) in span{promptA-base, promptB-base}
-  resid      = out-of-plane fraction of (steerAB - base)
-
-Plus a PCA scatter (natural clusters + steered centroids) at four depths.
-
-    python src/mech/manifold.py --pairs "de,cot:present  ru,humor:funny"
-"""
+"""Where jointly steered activations land relative to genuinely prompted ones."""
 from __future__ import annotations
 
 import argparse
