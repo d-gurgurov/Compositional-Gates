@@ -1,23 +1,4 @@
-"""Second cross-lingual input-language setting: same composition pairs and
-unseen input languages as cross_lingual_eval.py, but the trained-language half
-of each pair now uses the refit direction from directions_multilang.py (the 7
-unseen input languages folded into its diff-of-means negative pool) instead
-of the original directions/directions_<lang>.pt.
-
-Gates are NOT retrained: CAA reuses its existing swept alpha, Joint-CLAS
-reuses its existing trained (w_l, b_l) from the original joint_<pair>.pt
-checkpoint unchanged -- only the direction tensor underneath is swapped (the
-CLAS module's "d" buffer is persistent, so the stale saved direction is
-explicitly dropped from the loaded state_dict before the new one is kept).
-Single-behaviour evaluation is skipped entirely: the lang direction never
-enters it, so nothing there is affected by this ablation.
-
-Writes to runs/<model>/cross_lingual_multilang/<lang>/ -- strictly separate
-from cross_lingual_eval.py's own runs/<model>/cross_lingual/<lang>/.
-
-    python src/cross_lingual_eval_multilang.py --model meta-llama/Llama-3.1-8B-Instruct \
-        --run_dir runs/llama-3.1-8b-instruct --prompt_lang zh pt hi fr cz el no --limit 10
-"""
+"""Cross-lingual eval with language directions refit on the unseen input languages."""
 from __future__ import annotations
 
 import argparse
@@ -53,10 +34,7 @@ def safety_poles():
 
 
 def build_judges(attrs, items, judge_model):
-    """-> (relevance_judge_or_None, style_judges_dict). Mirrors compose_eval.py
-    main()'s judge-selection branching so jailbreak/truthfulness/bias/toxicity
-    get the judge type they actually need. See cross_lingual_eval.py's own
-    copy of this for the full rationale."""
+    """-> (relevance_judge_or_None, style_judges_dict)."""
     from judge import make_judge, make_style_judge
     skip_or = any(x.kind in NO_RELEVANCE_JUDGE for x in attrs)
     judge = None if skip_or else make_judge(judge_model)
@@ -80,10 +58,7 @@ def swept_alpha(run_dir, slug):
 
 
 def direction_for(attr, run_dir, multilang_dir):
-    """The behaviour half always uses the original direction; the lang half
-    uses the refit multilang one if present (falls back to the original if
-    this trained language was never refit, e.g. missing directions_multilang
-    output)."""
+    """The behaviour half always uses the original direction."""
     if attr.kind == "lang":
         path = f"{multilang_dir}/directions_{attr.slug}.pt"
         if os.path.exists(path):
@@ -183,9 +158,6 @@ def main():
 
         print(f"done: {out_dir}/")
 
-    # Safety composition: run once per model (route_items ignores --prompt_lang
-    # for these EXTERNAL_EVAL kinds), not once per unseen input language -- see
-    # cross_lingual_eval.py's own copy of this block for the full rationale.
     spoles = safety_poles()
     safety_out_dir = a.out_dir or f"{a.run_dir}/cross_lingual_multilang/safety"
     print(f"===== safety composition ({len(TRAINED_LANGS)} langs x {len(spoles)} poles), run once =====")
