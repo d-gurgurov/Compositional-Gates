@@ -1,26 +1,4 @@
-"""What happens after steering? h.d_l and ||h_l|| per layer, over prompt tokens
-and generated tokens, against the model's own natural / instructed range --
-saved as two separate figures (projection, residual norm). A third figure
-tracks the shift in projection relative to baseline for LAS / CLAS / prompted
-(moved here from the retired layers.py; the single-block-injection comparison
-that used to accompany it is dropped).
-
-Also, at *every* layer (one capture pass per condition covers them all --
-capture=True alongside the steering fn, on the same BlockIntervention hook
-already used for tracing, so no extra forward pass per layer): the final
-generated-token representation (the last decode-step's residual) under
-baseline/instructed/LAS/CLAS, PCA'd onto a shared PC1/PC2 basis per layer
-with a density contour per condition (mech/_pca.py), plus the 1D Wasserstein
-(Earth Mover's) distance from instructed (just asking, the same anchor
-table_bounds itself uses) to LAS/CLAS on each PC -- i.e. does steering end up
-somewhere representationally different from plain prompting, not just from
-doing nothing. The EMD reported (and what mech/tables.py's `emd` table
-aggregates) is the *mean over every layer*, not one snapshot -- but only
-three representative depths (early/middle/late, evenly spaced by fraction of
-network depth) get an actual rendered PCA panel, in one figure per attribute.
-
-    python src/mech/bounds.py --attrs de,ru,cot:present
-"""
+"""Projection, norm and shift of h_l onto d_l for baseline, prompted, CAA and CLAS."""
 from __future__ import annotations
 
 import argparse
@@ -39,10 +17,6 @@ from mech._pca import depth_layers, fit_project, scatter_contour  # noqa: E402
 from mech._style import C, SMALL, disp, outpath, save, setup, standalone_legend  # noqa: E402
 from mech._trace import rec_fn, trace, zero_probe  # noqa: E402
 
-# "instructed" is the same condition the rest of the paper calls "Prompted"
-# (just asking, no steering), but it keeps its own colourblind-safe C[2]
-# here rather than Prompted's promptcolor (#466EB4) -- that blue sits too
-# close to CLAS's C[0] (#0173B2) to tell the two lines apart on this plot.
 _ST = {"baseline": (C[4], "--"), "instructed": (C[2], "--"), "LAS": (C[1], "-"), "CLAS": (C[0], "-")}
 _COND_LABEL = {"baseline": "Baseline", "instructed": "Instructed", "LAS": disp("LAS"), "CLAS": "CLAS",
               "prompted": "Prompted"}
@@ -62,17 +36,13 @@ def dump(path, obj):
 
 
 def _phase_path(out, ph):
-    """out.pdf -> out_prompt.pdf / out_gen.pdf -- the filename carries which
-    phase it is, since the plot itself carries no title."""
+    """out.pdf -> out_prompt.pdf / out_gen.pdf."""
     stem = out.rsplit(".", 1)[0]
     return f"{stem}_{ph}.pdf"
 
 
 def plot_raw(attr, T, L, key, ylabel, out):
-    """One separate figure per phase (prompt, gen) -- no title, no legend on
-    the plot itself; the filename (see _phase_path) says which phase, and
-    the legend is its own standalone file (legend_raw.pdf next to these),
-    since it's the same 4 conditions/colours for every attribute here."""
+    """One separate figure per phase (prompt, gen)."""
     setup()
     import matplotlib.pyplot as plt
     for ph in ("prompt", "gen"):
@@ -94,10 +64,9 @@ def plot_raw(attr, T, L, key, ylabel, out):
 
 
 def plot_delta(attr, T, L, out):
-    """Shift in projection vs. baseline, for the conditions that matter for the
-    "does the coefficient need to be contextual" question -- CAA, CLAS, prompted.
-    One separate figure per phase, no title, no legend on the plot itself
-    (see plot_raw) -- legend_delta.pdf is its own standalone file."""
+    """Shift in projection vs. baseline, for the conditions that matter for the "does the
+    coefficient need to be contextual" question.
+    """
     def d(cond):
         return {ph: [None if T[cond][ph][l] is None or T["baseline"][ph][l] is None
                      else T[cond][ph][l]["proj"] - T["baseline"][ph][l]["proj"] for l in L]
@@ -124,16 +93,7 @@ def plot_delta(attr, T, L, out):
 
 @torch.no_grad()
 def capture_last(model, tok, prompts, layers, fn, mnt, bs):
-    """Final generated-token residual at every layer in `layers`, one (N, d)
-    array per layer -- one generate() pass captures all of them together.
-
-    Inlines gen_fixed's own batching loop rather than calling it: gen_fixed
-    opens its own BlockIntervention(fn=fn) internally, so wrapping it in a
-    second one here (to add capture=True) would register two hooks on the
-    same block and apply the steering delta twice. capture=True records
-    h[:, -1] on every forward call (prefill, then each decode step); the
-    last entry per batch is the residual right after the final generated
-    token. fn=None for a plain (unsteered) pass."""
+    """Final generated-token residual at every layer in `layers`, one (N, d) array per layer."""
     out = {l: [] for l in layers}
     for i in range(0, len(prompts), bs):
         text = [chat(tok, p) for p in prompts[i:i + bs]]
@@ -142,9 +102,6 @@ def capture_last(model, tok, prompts, layers, fn, mnt, bs):
         with BlockIntervention(model, layers, fn=fn, capture=True) as bi:
             model.generate(**enc, max_new_tokens=mnt, min_new_tokens=mnt,
                            do_sample=False, pad_token_id=tok.pad_token_id)
-        # bi.cache[l] is the raw per-forward-call list, (batch, d) each; stacked()
-        # would instead torch.cat them all into one (n_calls*batch, d) blob, losing the
-        # per-call boundary -- the last LIST ENTRY is the final decode step's batch.
         for l in layers:
             out[l].append(bi.cache[l][-1].numpy())
     return {l: np.concatenate(v, axis=0) for l, v in out.items()}
@@ -152,21 +109,10 @@ def capture_last(model, tok, prompts, layers, fn, mnt, bs):
 
 def pca_emd(model, tok, attr, fn_las, fn_clas, base_p, instr_p, mnt, bs, all_layers, plot_layers,
            out_pca, out_emd):
-    """PCA + EMD-vs-instructed at *every* layer in all_layers (one capture pass per
-    condition covers all of them); the EMD reported in the table is the mean over
-    every layer, not just one -- but only plot_layers (early/mid/late) get a
-    rendered PCA panel, one figure with one panel per depth.
-
-    Anchor is "instructed" (just asking), not baseline: the question is
-    whether LAS/CLAS's representation ends up somewhere different from what
-    plain prompting already gets you, matching table_bounds's own choice of
-    anchor (see mech/tables.py's bounds_table).
-
-    fn_las/fn_clas: BlockIntervention-compatible steering fns for the two
-    conditions -- rec_fn(LAS(D, alpha)) / rec_fn(clas) for a single attribute
-    (the original use), or a steering.Compose(...) of several attributes'
-    modules for a composed pair (see mech/compose.py's pca_emd_pair caller),
-    so this one function covers both without duplicating the PCA/EMD code."""
+    """PCA + EMD-vs-instructed at *every* layer in all_layers (one capture pass per condition
+    covers all of them); the EMD reported in the table is the mean over every layer, not just
+    one.
+    """
     from scipy.stats import wasserstein_distance
 
     conds = {
@@ -182,9 +128,6 @@ def pca_emd(model, tok, attr, fn_las, fn_clas, base_p, instr_p, mnt, bs, all_lay
         reps = {k: v[l] for k, v in conds.items()}
         proj, evr = fit_project(reps)
         per_layer_proj[l] = (proj, evr)
-        # "baseline" here is baseline vs. instructed -- the natural, no-steering
-        # gap between doing nothing and just asking, kept as a reference scale
-        # for how far LAS/CLAS's OWN distance from instructed is by comparison.
         for cond in ("baseline", "LAS", "CLAS"):
             per_layer_emd[l][cond] = {f"pc{i + 1}": float(wasserstein_distance(proj["instructed"][:, i], proj[cond][:, i]))
                                        for i in range(2)}
