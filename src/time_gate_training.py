@@ -1,13 +1,4 @@
-"""One-off timing probe: measures real wall-clock seconds for a single-
-attribute CLAS training run vs. a jointly-trained pair, using the exact
-hyperparameters the campaign actually used (steps=32, n_train=60, n_val=20,
-accum=0 -> len(train)). Model is loaded once and reused for both timings so
-the reported seconds isolate training-loop cost from one-time model-load
-overhead. Writes nothing to runs/ -- read-only except for GPU memory.
-
-    python .time_gate_training.py --model meta-llama/Llama-3.1-8B-Instruct \
-        --run_dir runs/llama-3.1-8b-instruct --lang it --behaviour jailbreak:present
-"""
+"""Wall-clock time of single-attribute vs. joint gate training."""
 import argparse
 import json
 import time
@@ -50,11 +41,6 @@ torch.cuda.synchronize()
 single_s = time.perf_counter() - t0
 print(f"RESULT {a.run_dir} single ({a.lang}): {single_s:.2f}s total, {single_s/STEPS:.3f}s/step", flush=True)
 
-# ---- joint pair (trained language + style behaviour) ----
-# style behaviours (cot/formality/humor) have no deterministic completion
-# transform (attributes.py's steerable_target), so the real campaign trains
-# them from teacher-distilled completions pooled under runs/gold/<teacher>/
-# instead of steer_items() -- mirrors sensing_joint.py's --data branch exactly.
 pair_attrs = parse_attrs(f"{a.lang},{a.behaviour}")
 clas_by_key = {}
 for at in pair_attrs:
