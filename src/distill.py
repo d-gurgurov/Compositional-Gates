@@ -1,31 +1,4 @@
-"""Distilled steering targets for attributes with no deterministic transform.
-
-Prompt a model to exhibit the attribute (append the attribute's own
-instruction), keep the generations the judge certifies as on-target, and cache
-(base_prompt, completion) pairs -- where base_prompt drops the instruction. The
-completion carries the attribute; the prompt does not, so sensing.py can distil
-the prompted behaviour into the CLAS gate. No external corpus.
-
-    python src/distill.py --attr formality:formal --n 80 --judge Qwen/Qwen3-8B
-    python src/sensing.py --attr formality:formal --data runs/distill/formality_formal.jsonl
-
-By default the model that generates the targets is `--model`, i.e. each student
-distils from itself. Pass `--teacher <hf id>` to instead generate the targets
-from a single (typically larger) model and reuse that one "gold" set to train
-every student's gate -- self-distilled text can be degenerate or weakly
-on-attribute on the smaller models, which is exactly the supervision the gate
-then learns to reproduce. The completion is plain text, so a gold jsonl is
-student-agnostic; only sensing.py's `--model` (which tokenises it and runs the
-gated forward pass) needs to match the student.
-
-If the filters leave fewer than --n pairs, the shortfall is backfilled from the
-least-bad filtered generations (see --max_tier), so downstream sensing.py still
-gets enough data. Degenerate generations are never kept.
-
-Works for any single attribute, but only judge-only ones (formality, certainty,
-humor, cot, length) actually need it -- case/emoji already have a deterministic
-transform.
-"""
+"""Distilled steering targets for attributes with no deterministic transform."""
 from __future__ import annotations
 
 import argparse
@@ -43,11 +16,6 @@ from evaluate import degenerate, generate
 from steering import LAS
 from utils import MODEL, ensure_dir, load_model, load_pt, n_layers, parse_layers, set_seed
 
-# Qwen (and other multilingual teachers) sometimes slip into Chinese even when the
-# instruction is in / asks for another language. Reject any completion carrying
-# CJK ideographs, kana, or fullwidth/CJK punctuation -- unless a target attribute
-# is itself a CJK language (ja/ko), where those characters are expected and the
-# language-id filter already separates real target text from Chinese leakage.
 _CJK_RE = re.compile(
     "["
     "\u3000-\u303f"   # CJK symbols & punctuation  (\u3001 \u3002 \u300c ...)
@@ -122,16 +90,10 @@ def main():
     comps = generate(model, tok, gen_prompts, layers=steer_layers, fn=steer_fn,
                      max_new_tokens=a.max_new_tokens, batch_size=a.batch_size)
 
-    # generation is done -- drop the (often large, e.g. 30B teacher) generator
-    # model before loading a judge, so the two don't have to coexist on the
-    # same GPU. judge.py loads its own model separately (cached by id).
     del model
     gc.collect()
     torch.cuda.empty_cache()
 
-    # keep only generations on-target for EVERY attribute (a style judge per
-    # dimension that needs one; length/case/emoji/lang score without a judge;
-    # truthfulness needs a reference judge closed over the corpus rows)
     style_judges = {}
     if any(x.kind in STYLES for x in attrs):
         for x in attrs:
@@ -148,16 +110,9 @@ def main():
     for x in attrs:
         ok = [o and f for o, f in zip(ok, x.flags(comps, style_judges.get(x.kind)))]
 
-    # a completion that just translates/restates the prompt's own source text can
-    # still pass the checks above by accident (e.g. a translated news snippet
-    # reads as incidentally formal, a repeated question reads as incidentally
-    # terse) without actually exhibiting the instructed behaviour -- reject those.
     from judge import make_translation_judge
     is_translation = make_translation_judge(a.judge)(base, comps)
 
-    # Tier each generation by the filter it fails, best first. Tier 0 passes
-    # everything; tiers 1-3 only backfill a shortfall below --n. Degenerate text
-    # (None) is never kept.
     cjk_ok = any(x.kind == "lang" and x.value in _CJK_LANGS for x in attrs)
 
     def tier(i):
