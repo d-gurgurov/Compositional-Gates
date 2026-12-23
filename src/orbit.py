@@ -1,27 +1,4 @@
-"""ORBIT baseline (Ghasemi et al., "ORBIT: Training-Free Multi-Attribute Behavioral
-Steering via Orthogonal Subspace Rotation", arXiv 2606.22357). Compositional-only,
-training-free: nothing is learned, the intervention is a norm-preserving rotation
-of each response token's activation toward the attribute directions it currently
-points away from.
-
-Following the authors' released code:
-  - one global plane per attribute, shared by every LayerNorm site. Per-site mean
-    differences v (positive minus negative, last prompt token) are normalized; b1 is
-    the candidate with the highest mean cosine to the others, b2 the first principal
-    component of the centred candidates, orthogonalized against b1.
-  - joint subspace E from the SVD of the attributes' axes, keeping singular values
-    above 1e-6 * sigma_1 (Algorithm 1 step 1).
-  - gate g_k = max(0, -b1_k . h), target r = sum_k g_k b1_k, t = r / |r|; the
-    in-subspace part of h is rotated to |h_in| t_in and the orthogonal part is kept.
-  - boost alpha * sum_k g_k delta_k after rotation, delta_k the site's mean
-    difference projected onto the global plane. alpha is calibrated per combination
-    by a coherence-gated binary search over [0, 3].
-
-Steering hooks sit on the output of input_layernorm and post_attention_layernorm in
-every block; at each decoding step only the current response token is steered.
-
-    python src/orbit.py --attrs de,cot:present --model meta-llama/Llama-3.1-8B-Instruct --out runs/.../orbit.json
-"""
+"""ORBIT baseline (Ghasemi et al.): multi-attribute steering via orthogonal subspace rotation."""
 from __future__ import annotations
 
 import argparse
@@ -58,9 +35,7 @@ COHERENCE_PROMPT = (
 
 
 def site_modules(model):
-    """-> [(layer, site_name, module)] in forward order. Parallel blocks (Cohere/Aya) have no
-    post_attention_layernorm: attention and MLP read the same normalized input there, so the
-    input_layernorm site already covers both."""
+    """-> [(layer, site_name, module)] in forward order."""
     return [(l, name, getattr(blk, name)) for l, blk in enumerate(get_blocks(model))
             for name in SITES if hasattr(blk, name)]
 
@@ -86,11 +61,7 @@ def unit(v):
 
 
 def global_plane(mean_diffs, select="max_sim"):
-    """{site: v} for one attribute -> (b1, b2 or None), shared by every site.
-    b1 selected across sites as in the authors' load_global_layernorm_vectors: max_sim (the candidate
-    with the highest mean cosine to the others), max_norm (the largest raw mean difference), or mean
-    (the normalized mean of the candidates). b2 = PC0 of the centred candidates, orthogonalized
-    against b1."""
+    """{site: v} for one attribute -> (b1, b2 or None), shared by every site."""
     keys = list(mean_diffs)
     cand = torch.stack([unit(mean_diffs[k]) for k in keys])  # (M, d)
     if select == "max_sim":
@@ -106,7 +77,8 @@ def global_plane(mean_diffs, select="max_sim"):
 
 def site_plane(P, N, v):
     """Per-site plane: b1 = the site's own unit mean difference, b2 = PC0 of its centred paired
-    differences (the earlier per-site construction), orthogonalized against b1."""
+    differences (the earlier per-site construction), orthogonalized against b1.
+    """
     b1 = unit(v)
     D = P - N
     _, _, vT = torch.linalg.svd(D - D.mean(0, keepdim=True), full_matrices=False)
@@ -115,8 +87,7 @@ def site_plane(P, N, v):
 
 
 def balance_deltas(axes_per_attr):
-    """Authors' hybrid_boost_vector_balance="module_median": at each site, rescale every attribute's boost
-    vector to the median norm over the attributes at that site (direction unchanged)."""
+    """Authors' hybrid_boost_vector_balance="module_median"."""
     for key in axes_per_attr[0]:
         norms = torch.stack([axes[key][2].norm() for axes in axes_per_attr])
         target = norms.median()
@@ -132,8 +103,7 @@ def project_plane(v, b1, b2):
 
 
 def joint_basis(axes_per_attr, key, thresh=1e-6):
-    """Algorithm 1 step 1: E = the first m left singular vectors of V = [b1_1 | b2_1 | ... | b1_K | b2_K],
-    with m the count of singular values above thresh * sigma_1 (effective rank)."""
+    """Algorithm 1 step 1: E = leading left singular vectors of V = [b1_1 | b2_1 | ... | b2_K]."""
     cols = []
     for axes in axes_per_attr:
         b1, b2, _ = axes[key]
@@ -205,9 +175,7 @@ BOOST_GRID = (0.0, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0)
 
 
 def calibrate_boost(orbit, model, tok, attrs, tune, judge_id, grid=BOOST_GRID, max_new_tokens=256, batch_size=90):
-    """Per-combination boost: the grid value with the highest HM on the tuning slice, scored with the
-    same judges and metric as the final eval (HM is not monotone in the boost, so no binary search).
-    Ties go to the smaller boost."""
+    """Per-combination boost."""
     best, best_hm = 0.0, -1.0
     for alpha in grid:
         orbit.boost = alpha
