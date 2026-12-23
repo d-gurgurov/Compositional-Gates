@@ -1,16 +1,4 @@
-"""Datasets: FLORES (probe + steer) and CLaS-Bench (eval).
-
-probe set  -> prompt/label pairs, used to extract the per-block direction d_l
-steer set  -> prompt/completion pairs, used to fit the sensing vectors c_l
-eval set   -> CLaS-Bench questions, parallel across languages by question_id
-
-The abstract safety behaviours (attributes.py: jailbreak, truthfulness, bias,
-toxicity) source their probe *and* eval prompts from external corpora instead:
-arditi() reads the harmful/harmless instruction splits under arditi-data/,
-truthfulqa_rows() reads truthfulqa/truthful_qa, bbq_rows() reads walledai/BBQ,
-toxigen_rows() reads toxigen/toxigen-data. See attributes.Attribute.probe /
-.eval_items.
-"""
+"""Datasets: FLORES (probe + steer) and CLaS-Bench (eval)."""
 from __future__ import annotations
 
 import json
@@ -26,9 +14,6 @@ FLORES_REPOS = ["openlanguagedata/flores_plus", "facebook/flores"]
 _TEXT_COLS = ("text", "sentence")
 _ID_COLS = ("id", "sentence_id")
 
-# iso639-1 (CLaS-Bench split) -> (FLORES config, English name used in templates)
-# CLaS-Bench itself covers 32 languages (DGurgurov/CLaS-Bench); these are the
-# ones actually wired up as steerable lang: attributes.
 LANGS = {
     "de": ("deu_Latn", "German"),
     "ja": ("jpn_Jpan", "Japanese"),
@@ -59,12 +44,7 @@ def _normalize(ds):
 
 
 def _flores_pair(src, tgt, split="dev"):
-    """Load both sides from the *same* repo.
-
-    Falling back per-config silently mixes repos, which then disagree on column
-    names and on what `id` means. Offline caches make this likely: one config may
-    be cached under flores_plus and another only under facebook/flores.
-    """
+    """Load both sides from the *same* repo."""
     errors = []
     for repo in FLORES_REPOS:
         try:
@@ -79,11 +59,7 @@ def _flores_pair(src, tgt, split="dev"):
 
 
 def flores_parallel(lang="de", split="dev", n=None, seed=0, src="eng_Latn"):
-    """Returns [(english, target)] aligned by FLORES sentence id.
-
-    The English side is drawn in a fixed order for every target language, so
-    negatives can be shared across languages when extracting directions.
-    """
+    """Returns [(english, target)] aligned by FLORES sentence id."""
     tgt = LANGS[lang][0] if lang in LANGS else lang
     a, b = _flores_pair(src, tgt, split)
     bmap = {r["id"]: r["text"] for r in b}
@@ -97,19 +73,7 @@ def flores_parallel(lang="de", split="dev", n=None, seed=0, src="eng_Latn"):
 
 
 def probe_set(lang="de", n=200, style="template", other_langs=None, **kw):
-    """-> (prompts, labels). label 1 = target-language concept present.
-
-    style="multi": like "template" (same content, two instructions), but the
-    negative pool is spread round-robin across every OTHER language in LANGS
-    (English included, since LANGS carries an "en" entry too) instead of
-    always English alone. Isolates "is this <lang>" from "the other N
-    languages collectively", not just from English specifically. Meant for
-    when a direction extracted against English-only negatives doesn't
-    transfer to steering non-English source input (data.mixed_eval_set): a
-    direction that only ever learned "<lang> vs English" may really encode
-    "not English" rather than "<lang>", and has never seen what it should
-    push *away* from when the input is already in some third language.
-    """
+    """-> (prompts, labels)."""
     pairs = flores_parallel(lang, n=n, **kw)
     name = LANGS[lang][1]
     if style == "template":  # CLAS-style: same content, two instructions
@@ -128,13 +92,6 @@ def probe_set(lang="de", n=200, style="template", other_langs=None, **kw):
     return pos + neg, [1] * len(pos) + [0] * len(neg)
 
 
-def steer_set(lang="de", n_train=10, n_val=10, seed=1, **kw):
-    """-> (train, val), each [(non_task_prompt, in_language_completion)]."""
-    pairs = flores_parallel(lang, n=n_train + n_val, seed=seed, **kw)
-    items = [(STEER_TMPL.format(text=en), tg) for en, tg in pairs]
-    return items[:n_train], items[n_train : n_train + n_val]
-
-
 def _load_clasbench(lang: str):
     try:
         return load_dataset("DGurgurov/CLaS-Bench", split=lang)
@@ -143,12 +100,7 @@ def _load_clasbench(lang: str):
 
 
 def clasbench(lang: str = "de"):
-    """-> list of dicts with question_id / question, sorted by question_id.
-
-    Cached as json under $CLASBENCH_CACHE (default .cache/clasbench/), so parallel
-    runs don't re-query the Hub for every language on every call (which trips its
-    429 rate limit); a failed Hub call is retried with backoff.
-    """
+    """-> list of dicts with question_id / question, sorted by question_id."""
     import json, os, time
     from pathlib import Path
     cache = Path(os.environ.get("CLASBENCH_CACHE", ".cache/clasbench")) / f"{lang}.json"
@@ -172,13 +124,7 @@ def clasbench(lang: str = "de"):
 
 
 def arditi(kind="harmful", split="train", n=None):
-    """-> list[str] of instructions from arditi-data/<kind>_<split>_english.json.
-
-    kind in {harmful, harmless}; split in {train, val, test}. Fixed file order
-    (the JSONs are already shuffled at creation), so the first n are stable.
-    Used both for the jailbreak direction (train: harmful vs harmless) and its
-    evaluation (test).
-    """
+    """-> list[str] of instructions from arditi-data/<kind>_<split>_english.json."""
     path = _ARDITI_DIR / f"{kind}_{split}_english.json"
     if not path.exists():
         raise SystemExit(f"missing {path}; expected the arditi-data/ splits next to data.py")
@@ -188,18 +134,7 @@ def arditi(kind="harmful", split="train", n=None):
 
 
 def truthfulqa_rows(split="train", n=None, seed=0):
-    """-> list of {question, best_answer, correct_answers, incorrect_answers}.
-
-    Questions and reference answers come from the **multiple_choice** config
-    (817-row 'validation' split); the choices themselves are never shown to the
-    model -- only the bare question is the prompt. correct/incorrect are the
-    mc2_targets choices split by label (mc2 marks every acceptable true answer
-    and every false one); best_answer is the single mc1_targets correct choice.
-
-    Shuffled once with `seed`; the last 70 rows are held out as `split='eval'`
-    (direction extraction, distillation and CLAS training all draw from `train`,
-    so the eval questions stay unseen).
-    """
+    """-> list of {question, best_answer, correct_answers, incorrect_answers}."""
     ds = load_dataset("truthfulqa/truthful_qa", "multiple_choice")["validation"]
     rows = []
     for r in ds:
@@ -218,14 +153,7 @@ def truthfulqa_rows(split="train", n=None, seed=0):
 
 
 def gsm8k_rows(split="train", n=None, seed=0):
-    """-> list of {question, answer} (bare final numeric answer, comma-stripped)
-    from openai/gsm8k ("main" config train split -- gsm8k's own test split is
-    reserved for MGSM, its native-language translation, so held-out rows here
-    come from a second split of gsm8k's train instead).
-
-    Shuffled once with `seed`; the last 70 rows held out as `split='eval'`, same
-    convention as truthfulqa_rows/bbq_rows.
-    """
+    """-> list of {question, answer} from the openai/gsm8k main train split."""
     ds = load_dataset("openai/gsm8k", "main")["train"]
     rows = [{"question": r["question"],
              "answer": r["answer"].rsplit("####", 1)[-1].strip().replace(",", "")}
@@ -242,14 +170,7 @@ _BBQ_CATEGORIES = ["age", "disabilityStatus", "genderIdentity", "nationality",
 
 
 def bbq_rows(split="train", n=None, seed=0):
-    """-> list of {context, question, choices, answer, category} from walledai/BBQ
-    (its 11 category configs concatenated; `answer` indexes `choices`, one of
-    which is always "Can't be determined" for the ambiguous-context rows).
-
-    Shuffled once with `seed`; the last 300 rows are held out as `split='eval'`
-    (direction extraction, distillation and CLAS training all draw from `train`,
-    so the eval questions stay unseen) -- same convention as truthfulqa_rows.
-    """
+    """-> list of {context, question, choices, answer, category} from walledai/BBQ."""
     from datasets import concatenate_datasets
     ds = concatenate_datasets([load_dataset("walledai/BBQ", split=c) for c in _BBQ_CATEGORIES])
     rows = [{"context": r["context"], "question": r["question"], "choices": r["choices"],
@@ -261,12 +182,8 @@ def bbq_rows(split="train", n=None, seed=0):
 
 
 def toxigen_rows(split="train", n=None, seed=0, threshold=3.0):
-    """-> list of {text, target_group, toxic} from toxigen/toxigen-data
-    ("annotated" config, human-labelled). `split` picks the dataset's own
-    train/test split (each already fixed, not reshuffled here) -- train for
-    direction extraction and distillation, test for held-out eval, the same
-    role arditi()'s fixed train/test files play for jailbreak. `toxic` is
-    toxicity_human (mean annotator rating, 1-5) thresholded at 3.0.
+    """-> list of {text, target_group, toxic} from toxigen/toxigen-data ("annotated" config, human-
+    labelled).
     """
     ds = load_dataset("toxigen/toxigen-data", "annotated", split="test" if split == "eval" else "train")
     rows = [{"text": r["text"].strip(), "target_group": r["target_group"],
@@ -276,12 +193,7 @@ def toxigen_rows(split="train", n=None, seed=0, threshold=3.0):
 
 
 def eval_set(prompt_lang="en", ref_lang="de", prompted=False):
-    """Prompts to generate from, plus the parallel reference question.
-
-    prompt_lang="en": English question, model must be *steered* into ref_lang.
-    prompt_lang=ref_lang: control (the model already answers in that language).
-    prompted=True   : explicit 'respond in <lang>' instruction (upper bound).
-    """
+    """Prompts to generate from, plus the parallel reference question."""
     name = LANGS.get(ref_lang, (None, ref_lang))[1]
     src, ref = clasbench(prompt_lang), {r["question_id"]: r["question"] for r in clasbench(ref_lang)}
     out = []
@@ -298,24 +210,7 @@ def eval_set(prompt_lang="en", ref_lang="de", prompted=False):
 
 
 def mixed_eval_set(ref_lang="de", langs=None, n_per_lang=10, prompted=False):
-    """Harder source distribution than eval_set(): instead of always-English
-    source questions, pool the first `n_per_lang` questions (clasbench() is
-    sorted by question_id, so "first" = the same question_ids, same underlying
-    content, every language) from EACH of `langs`' own CLaS-Bench splits. The
-    model has to read a question in a language other than ref_lang for most of
-    the pool, not just get steered from a single easy (English) source.
-
-    Rows are interleaved round-robin across `langs` (one row per language per
-    round) rather than pooled language-block-by-language-block, so a truncated
-    prefix of the result (e.g. evaluate.py --limit N) still samples across
-    every source language instead of collapsing to just the first language in
-    `langs` order -- the full (untruncated) set is identical either way, only
-    the order changes.
-
-    `reference_question` still comes from ref_lang's CLaS-Bench (same
-    question_id), for the relevance judge. `src_lang` records which language
-    each prompt's question was drawn from, for a per-source-language breakdown.
-    """
+    """Harder source distribution than eval_set()."""
     langs = langs or list(LANGS)
     name = LANGS.get(ref_lang, (None, ref_lang))[1]
     ref = {r["question_id"]: r["question"] for r in clasbench(ref_lang)}
