@@ -1,14 +1,4 @@
-"""Logit lens under steering: decode h_l through the final norm + unembedding at
-every layer and watch the next-token distribution.
-
-  - KL(cond || prompted)     (does steering converge toward the prompted model?)
-
-Entropy and KL(.||baseline) are still computed and kept in the JSON, but the
-figure shows only the question that matters here -- convergence to the
-genuinely-instructed model.
-
-    python src/mech/logitlens.py --attrs de,cot:present
-"""
+"""Logit lens under steering: per-layer KL to the prompted model."""
 from __future__ import annotations
 
 import argparse
