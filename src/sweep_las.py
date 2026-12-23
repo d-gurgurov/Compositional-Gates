@@ -1,13 +1,4 @@
-"""Constant-alpha LAS baseline for a single attribute -- grid-searches alpha on
-a held-out slice of the eval prompts, then reports the selected alpha.
-
-Works for any attribute, language or not (case:upper, formality:formal, ...),
-via the same --attr/--lang convention as sensing.py: --attr overrides --lang.
-This is what run-double.sh calls per attribute before composing them, so the
-"combined" run steers each attribute at its own tuned alpha rather than a
-guessed constant. Note that grid search here is intentionally expensive (it
-needs generations per alpha); that cost gap versus CLAS is one of the results.
-"""
+"""Grid-search the constant LAS alpha for a single attribute on a held-out slice."""
 from __future__ import annotations
 
 import argparse
