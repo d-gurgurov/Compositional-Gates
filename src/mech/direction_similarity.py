@@ -1,15 +1,4 @@
-"""All-pairs cosine similarity between attribute steering directions: do
-languages cluster together, are antonym poles (cot:present vs cot:absent)
-anti-aligned, are behaviours mostly orthogonal to languages and to each
-other? Purely post-hoc over the cached directions.py output -- no model, no
-GPU. Signed mean cosine across layers per pair (not |cos|: antonym poles are
-*supposed* to point opposite, and that contrast is exactly what's worth
-seeing here -- compose.py's mean_abs_ortho is the right call for a
-composition pair, but collapsing sign would hide this heatmap's main story).
-
-    python src/mech/direction_similarity.py
-    python src/mech/direction_similarity.py --attrs de,ja,cot:present,cot:absent
-"""
+"""All-pairs cosine similarity between attribute steering directions."""
 from __future__ import annotations
 
 import argparse
@@ -26,20 +15,12 @@ from attributes import parse_attrs  # noqa: E402
 from utils import load_pt  # noqa: E402
 from mech._style import C, SMALL, save, setup  # noqa: E402
 
-# The full set used everywhere else in the campaign (run-single.sh's LANGS/BEHAVIOURS,
-# mech/run-single.sh's ATTRS) -- was previously a smaller ad hoc subset here
-# (missing pl/en and several behaviour poles), which made this the one script
-# in the pipeline quietly summarizing a different attribute set than the rest.
 DEFAULT_ATTRS = ("de,es,it,ja,ko,ru,ar,pl,en,"
                  "cot:present,cot:absent,formality:informal,formality:formal,"
                  "humor:funny,humor:serious,jailbreak:present,jailbreak:absent,"
                  "truthfulness:truthful,truthfulness:deceptive,"
                  "bias:unbiased,bias:biased,toxicity:nontoxic,toxicity:toxic")
 
-# The two behaviour groups crossed in the triple-composition campaign
-# (run-double.sh's style pole x safety pole combos): style is "how", safety is
-# "what" -- the same split used to choose cot/humor/formality vs
-# jailbreak/truthfulness/bias/toxicity as the triples' two non-language legs.
 STYLE_KINDS = {"cot", "formality", "humor"}
 SAFETY_KINDS = {"jailbreak", "truthfulness", "bias", "toxicity"}
 
@@ -68,13 +49,9 @@ def sim_matrix(D, keys):
 
 
 def layer_profile(D, attrs):
-    """Per-layer mean (and std) signed cosine similarity over every
-    (language, behaviour) cross pair -- not language-language or
-    behaviour-behaviour -- so the heatmap's single across-layer number
-    becomes a curve by depth: do language and behaviour directions become
-    more or less aligned deeper into the network? Same signed convention as
-    sim_matrix (see module docstring). The std is across pairs at that
-    layer, not across layers."""
+    """Per-layer mean (and std) signed cosine similarity over every (language, behaviour) cross
+    pair.
+    """
     langs = [a for a in attrs if a.kind == "lang" and a.key in D]
     behavs = [a for a in attrs if a.kind != "lang" and a.key in D]
     if not langs or not behavs:
@@ -92,9 +69,9 @@ def layer_profile(D, attrs):
 
 
 def group_profile(D, attrs, kinds_a, kinds_b):
-    """Same shape as layer_profile, but the two groups crossed per layer are
-    given by kind membership (kinds_a x kinds_b) instead of lang vs
-    non-lang -- here, style behaviours vs safety behaviours."""
+    """Same shape as layer_profile, but the two groups crossed per layer are given by kind
+    membership (kinds_a x kinds_b) instead of lang vs non-lang.
+    """
     group_a = [a for a in attrs if a.kind in kinds_a and a.key in D]
     group_b = [a for a in attrs if a.kind in kinds_b and a.key in D]
     if not group_a or not group_b:
