@@ -1,9 +1,4 @@
-"""Generate under an intervention and score with the CLaS-Bench metrics.
-
-LFS = fraction of outputs identified as the target language (FastText LID)
-OR  = LLM-as-a-judge relevance in {0,.5,1}
-LSS = harmonic mean of LFS and OR
-"""
+"""Generate under an intervention and score with the CLaS-Bench metrics."""
 from __future__ import annotations
 
 import argparse
@@ -32,14 +27,7 @@ def _generate_chunk(model, tok, prompts, layers, fn, max_new_tokens, site="block
 
 @torch.no_grad()
 def generate(model, tok, prompts, layers, fn=None, max_new_tokens=256, batch_size=70, site="block"):
-    """Chunk prompts into batch_size-sized groups and generate.
-
-    On CUDA OOM (a heavy teacher can leave just enough headroom that one
-    unlucky batch of longer sequences tips it over, even though earlier
-    batches at the same size were fine), halve the chunk size and retry rather
-    than losing everything generated so far. Stays at the smaller size for the
-    remaining prompts instead of growing back, to avoid oscillating retries.
-    """
+    """Chunk prompts into batch_size-sized groups and generate."""
     outs = []
     i, bs = 0, batch_size
     while i < len(prompts):
@@ -66,11 +54,6 @@ def degenerate(text, min_chars=20, max_repeat=0.5):
 
 
 def score(items, completions, target="de", judge=None):
-    # degenerate is reported for diagnosis (tells a saturated LFS apart from a
-    # model steered into producing noise) but no longer gates LFS/LSS -- a
-    # correct-language-but-repetitive completion should show up as a language
-    # win with a separately-visible degenerate rate, not a silent LFS miss;
-    # a judge naturally penalizes incoherent/repetitive text in OR anyway.
     bad = [degenerate(c) for c in completions]
     flags = lang_id(completions, target)
     lfs = sum(flags) / len(flags)
@@ -87,7 +70,7 @@ def score(items, completions, target="de", judge=None):
 
 def build_fn(method, directions, layers, alpha=0.0, alpha_scale="abs", sensing=None,
              device="cuda", hint=""):
-    """-> (fn, handle). handle exposes .alphas for recording."""
+    """-> (fn, handle)."""
     if method in ("none", "prompt"):
         return None, None
     if method == "las":
