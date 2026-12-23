@@ -1,26 +1,4 @@
-"""Jointly-trained sensing vectors for one specific attribute combination.
-
-sensing.py trains each attribute's gate (w_l, b_l) alone. When several gates
-are then composed at inference (compose_eval.py --method clas, via
-steering.Compose), each one reads a residual it never saw during training --
-shifted by the OTHER attributes' deltas from earlier layers, since Compose
-always applies every attribute's delta from the same original h at a given
-layer, but that h already carries every earlier layer's compounded effect from
-every attribute. This script instead builds one CLAS per attribute and trains
-them *together*, with Compose active during training, so every gate learns to
-read the residual as it actually looks once the whole combination is steering
-at once.
-
-Directions stay per-attribute and reusable (unchanged from directions.py);
-only the trained (w_l, b_l) pair becomes specific to this combination -- gates
-jointly trained for de+humor:funny are not guaranteed to compose well with a
-third attribute, or with humor:funny alone. For freely composable gates (the
-default), use sensing.py + compose_eval.py --method clas instead; this is the
-accuracy-over-reuse alternative, for when compounding is confirmed to hurt.
-
-    python src/sensing_joint.py --attrs de,humor:funny
-    python src/compose_eval.py --attrs de,humor:funny --method jointclas --judge Qwen/Qwen3-8B
-"""
+"""Jointly-trained sensing vectors for one specific attribute combination."""
 from __future__ import annotations
 
 import argparse
