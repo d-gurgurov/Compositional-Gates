@@ -1,21 +1,4 @@
-"""Per-layer cosine similarity between steering directions of different attributes.
-
-Answers: do the language directions and the other attribute's direction point
-anywhere near each other, layer by layer? Near-orthogonality is what lets two
-attributes be steered independently and composed additively; strong overlap at a
-layer means the two behaviours share representational machinery there.
-
-    python src/plot_similarity.py --langs de,ja,ru,ko,es --formats case:upper \
-        --dirs runs/directions --out runs/figures/dir_similarity.pdf
-    python src/plot_similarity.py --langs de,ja --formats cot:present,humor:funny ...
-
-Reads only directions_<slug>.pt (no model). Plots one line per language x
-attribute pair, labelled by the attribute's full "kind:value" key -- not just
-the bare value, which collides across kinds (emoji:present vs cot:present are
-both "present"). The grey band is the language-language similarity for
-reference, so a lang-attribute curve sitting inside the band is "no more
-aligned than two languages are with each other".
-"""
+"""Per-layer cosine similarity between steering directions of different attributes."""
 from __future__ import annotations
 
 import argparse
@@ -29,14 +12,7 @@ from utils import parse_layers
 
 
 def load_dir(dir_dir, spec):
-    """-> (label, unit-normed directions (n_layers, k)).
-
-    Non-language attributes are labelled by their full "kind:value" key, not
-    the bare value -- several kinds share value names (emoji:present vs
-    cot:present, formality:formal reads oddly as just "formal"), so the bare
-    value alone is ambiguous once more than one non-language attribute is in
-    the plot.
-    """
+    """-> (label, unit-normed directions (n_layers, k))."""
     attr = parse_attrs(spec)[0]
     d = torch.load(f"{dir_dir}/directions_{attr.slug}.pt")["directions"].float()
     d = d / d.norm(dim=-1, keepdim=True).clamp_min(1e-12)
