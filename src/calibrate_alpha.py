@@ -1,13 +1,4 @@
-"""Median residual-stream norm ||h|| of a model, to hand-pick its scale-dependent
-hyperparameters in run-single.sh / run-double.sh (LAS alpha grid, CLAS anchor target,
-LR_B, sensing lr_w grid).
-
-LAS alpha is an absolute magnitude added along a unit-norm direction at every
-layer, so how hard it pushes depends on ||h||. This prints the median (over
-layers and prompts) last-prompt-token residual norm.
-
-    python src/calibrate_alpha.py --model google/gemma-2-9b-it
-"""
+"""Median residual-stream norm ||h|| of a model, used to set its scale-dependent hyperparameters."""
 from __future__ import annotations
 
 import argparse
