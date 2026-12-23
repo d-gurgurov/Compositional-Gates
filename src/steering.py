@@ -1,8 +1,4 @@
-"""Block-level activation interventions for HF decoder LMs: capture, LAS, CLAS.
-
-All interventions act on the residual stream at the *output* of a transformer
-block, i.e. h_{l,t}, matching Hsu et al. (CLAS).
-"""
+"""Block-level activation interventions for HF decoder LMs: capture, LAS, CLAS."""
 from __future__ import annotations
 
 import torch
@@ -31,12 +27,7 @@ def _unpack(out):
 
 
 class BlockIntervention:
-    """Context manager rewriting / recording the residual output of blocks.
-
-    fn(layer_idx, hidden) -> hidden. Pass fn=None for pure capture.
-    site="o_proj_in" hooks the input of each block's attention o_proj (the
-    concatenated head outputs) instead of the block output.
-    """
+    """Context manager rewriting / recording the residual output of blocks."""
 
     def __init__(self, model, layers, fn=None, capture=False, site="block"):
         self.blocks = get_blocks(model)
@@ -82,8 +73,7 @@ class BlockIntervention:
 
 
 def _record(store, idx, a, h, d):
-    """Save alpha plus the two things needed to interpret it: the probe
-    projection h.d at the same position, and the residual norm."""
+    """Save alpha plus the two things needed to interpret it."""
     store.setdefault(idx, []).append(
         {
             "alpha": a.detach().float().cpu(),
@@ -94,11 +84,7 @@ def _record(store, idx, a, h, d):
 
 
 class LAS:
-    """Baseline linear activation steering: h <- h + alpha * s(h) * d_l.
-
-    scale="abs"  -> s(h) = 1                (alpha is an absolute magnitude)
-    scale="norm" -> s(h) = ||h_{l,t}||_2    (alpha is a relative magnitude)
-    """
+    """Baseline linear activation steering: h <- h + alpha * s(h) * d_l."""
 
     def __init__(self, directions: torch.Tensor, alpha: float, scale: str = "abs", layers=None):
         self.d, self.alpha, self.scale = directions, alpha, scale
@@ -151,30 +137,14 @@ class CLAS(nn.Module):
     def forward(self, idx, h):
         return h + self.delta(idx, h)
 
-    def split_alpha(self, h, idx):
-        """-> (context term w.h, bias term b). If the bias dominates the variance,
-        the sensing vector has collapsed to a per-block constant."""
-        i = self.pos[idx]
-        return h.float() @ self.w[i], self.b[i].detach()
 
     def param_groups(self, lr_w=3e-3, lr_b=1e-1):
         """Paper uses a much larger lr for the bias term (1e-1 for Llama)."""
         return [{"params": [self.w], "lr": lr_w}, {"params": [self.b], "lr": lr_b}]
 
+
 class Compose:
-    """Steer several attributes at once by summing their per-block deltas.
-
-    Each part is (key, sub) where sub is an LAS or CLAS exposing delta(idx, h)
-    and the layers it acts on (LAS.active / CLAS.layers; None on LAS == all
-    layers). Every delta is computed from the *original* residual h, not the
-    running sum, so an attribute contributes exactly what it did in isolation:
-
-        h <- h + sum_a [idx in layers_a] * delta_a(idx, h)
-
-    This is what lets a two-attribute run reuse the single-attribute artefacts
-    unchanged -- Compose never re-fits anything, it just adds calibrated deltas.
-    A part active on a disjoint layer band simply doesn't fire at other layers.
-    """
+    """Steer several attributes at once by summing their per-block deltas."""
 
     def __init__(self, parts):
         self.parts = list(parts)
