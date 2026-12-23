@@ -1,18 +1,4 @@
-"""Second cross-lingual setting: refit the 'lang' (output-language) steering
-directions with the 7 unseen input languages from cross_lingual_eval.py
-(zh/pt/hi/fr/cz/el/no) folded into the diff-of-means negative pool, instead
-of contrasting each trained language only against the other 8 trained ones
-(data.py's probe_set(style="multi"), the real campaign's default -- see
-run-single.sh/run-double.sh's PROBE_STYLE). Behaviour (cot/formality/humor)
-directions are untouched -- this ablation only touches the lang half.
-
-Every output is written under directions_multilang/, never touching the
-original directions/ directory, so this is a strictly additive artifact next
-to the main campaign's.
-
-    python src/directions_multilang.py --model meta-llama/Llama-3.1-8B-Instruct \
-        --langs de,ja,ru,ko,es,it,ar,pl,en --run_dir runs/llama-3.1-8b-instruct
-"""
+"""Refit language directions with the unseen input languages added to the negative pool."""
 from __future__ import annotations
 
 import argparse
@@ -25,9 +11,6 @@ from pathlib import Path
 
 from utils import load_model, n_layers, parse_layers, save_json, set_seed
 
-# display names for the 7 unseen input languages (cross_lingual_eval.py),
-# used only to word the negative-pool prompts -- kept separate from data.py's
-# LANGS so this ablation never touches the shared dict other code iterates.
 NEW_LANG_NAMES = {
     "zh": "Chinese", "pt": "Portuguese", "hi": "Hindi", "fr": "French",
     "cz": "Czech", "el": "Greek", "no": "Norwegian",
@@ -39,9 +22,9 @@ def lang_name(code):
 
 
 def probe_set_wide(lang, other_langs, n=200, **kw):
-    """Like data.py's probe_set(style="multi"), but the negative pool is
-    round-robin over `other_langs` (trained + new unseen codes), not just
-    "every other LANGS entry"."""
+    """Like data.py's probe_set(style="multi"), but the negative pool is round-robin over
+    `other_langs` (trained + new unseen codes), not just "every other LANGS entry".
+    """
     pairs = flores_parallel(lang, n=n, **kw)
     name = lang_name(lang)
     pos = [TASK_TMPL.format(text=en, lang=name) for en, _ in pairs]
