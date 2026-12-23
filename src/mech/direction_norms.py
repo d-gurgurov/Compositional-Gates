@@ -1,21 +1,4 @@
-"""Raw (pre-normalization) diff-in-means magnitude per layer, per attribute:
-how strongly positive vs. negative probe activations separate in raw
-activation units, before directions.py unit-normalizes d_l. Every saved
-direction has norm 1 by construction (directions.mean_diff), so this is not
-cached anywhere -- redoes the same probe forward passes as directions.py,
-keeping ||diff|| instead of dividing it out. One plot per model, one line
-per attribute (languages use probe_style="multi" to match run-single.sh's
-PROBE_STYLE, exactly like directions.py's --langs path; behaviours use
-attr.probe(), exactly like its --attrs path).
-
-Also, per attribute, a PCA scatter (and a t-SNE one) of the positive/negative
-probe activations at three representative depths -- early/middle/late,
-evenly spaced by fraction of network depth, same convention as bounds.py's
-own PCA panels (mech/_pca.py) -- with a single density-contour ring per
-class. Saved separately, one file per attribute per depth.
-
-    python src/mech/direction_norms.py --model meta-llama/Llama-3.2-3B-Instruct
-"""
+"""Raw (pre-normalization) diff-in-means magnitude per layer and attribute."""
 from __future__ import annotations
 
 import argparse
@@ -38,9 +21,6 @@ DEFAULT_BEHAVIOURS = ("cot:present cot:absent formality:informal formality:forma
                       "truthfulness:truthful truthfulness:deceptive bias:unbiased "
                       "bias:biased toxicity:nontoxic toxicity:toxic")
 
-# Display names -- same ones the paper's tables use (make_tables.py's LANG_NAME
-# / BEHAVIOURS label field), kept as a local copy so this script doesn't need
-# to reach across into tables/.
 LANG_LABEL = {"lang:de": "German", "lang:es": "Spanish", "lang:it": "Italian",
              "lang:ru": "Russian", "lang:ja": "Japanese", "lang:ko": "Korean",
              "lang:ar": "Arabic", "lang:pl": "Polish", "lang:en": "English"}
@@ -56,10 +36,7 @@ BEHAVIOUR_LABEL = {
 
 
 def raw_norms(model, tok, pos, neg, layers, batch_size, as_chat):
-    """-> ({layer: raw ||mean(pos) - mean(neg)||}, pos_acts, neg_acts), no
-    unit-normalization. Returns the per-layer activation dicts too, so the
-    caller can PCA them at whichever layer separates best without a second
-    forward pass."""
+    """-> ({layer: raw ||mean(pos) - mean(neg)||}, pos_acts, neg_acts), no unit-normalization."""
     p = collect(model, tok, pos, layers, batch_size, as_chat)
     n = collect(model, tok, neg, layers, batch_size, as_chat)
     return {l: float((p[l].mean(0) - n[l].mean(0)).norm()) for l in layers}, p, n
@@ -67,9 +44,6 @@ def raw_norms(model, tok, pos, neg, layers, batch_size, as_chat):
 
 def attr_norms(model, tok, attr, layers, n_probe, batch_size):
     if attr.kind == "lang":
-        # probe_set -> (prompts, labels), not (pos, neg) -- split by label,
-        # matching directions.py's own extract_multi (the real pipeline's
-        # usage of this same function).
         prompts, labels = probe_set(attr.value, n=n_probe, style="multi")
         pos = [p for p, y in zip(prompts, labels) if y == 1]
         neg = [p for p, y in zip(prompts, labels) if y == 0]
@@ -81,10 +55,7 @@ def attr_norms(model, tok, attr, layers, n_probe, batch_size):
 
 
 def palette(n, cmap="turbo"):
-    """More distinguishable series than mech._style.C's 6 colours can cover.
-    Languages and behaviours now use different named colormaps (dotted vs.
-    solid linestyle already separates the two groups, so their colors are
-    free to repeat -- see main())."""
+    """More distinguishable series than mech._style.C's 6 colours can cover."""
     import matplotlib.pyplot as plt
     if cmap in ("tab10", "tab20"):
         colors = getattr(plt.cm, cmap).colors
@@ -93,12 +64,7 @@ def palette(n, cmap="turbo"):
 
 
 def distinct_colors(n, s=0.65, v=0.85):
-    """n hues spread by the golden angle (~137.5 deg) rather than evenly by
-    1/n -- unlike linear hue sampling (or tab20, which pairs each hue with a
-    light variant right next to it), this never clusters two adjacent-index
-    colors close in hue regardless of n, so it stays well-separated for an
-    arbitrary count like the 14 behaviours here (tab20's dark/light pairing
-    made several of them hard to tell apart in the 14-line plot)."""
+    """n hues spread by the golden angle (~137.5 deg) rather than evenly by 1/n."""
     import colorsys
     golden = 0.6180339887498949
     h = 0.08
@@ -110,9 +76,9 @@ def distinct_colors(n, s=0.65, v=0.85):
 
 
 def plot_pca(run_dir, attr, pos_acts, neg_acts, depths):
-    """pos_acts/neg_acts: {layer: (N, d) tensor} (every layer, from
-    raw_norms); depths: the 3 layer indices to actually render (see
-    mech._pca.depth_layers) -- one PCA file and one t-SNE file per depth."""
+    """pos_acts/neg_acts: {layer: (N, d) tensor} (every layer, from raw_norms); depths: the 3 layer
+    indices to actually render (see mech._pca.depth_layers).
+    """
     from mech._pca import fit_project, fit_project_tsne, scatter_contour
     from mech._style import C, SMALL
     setup()
@@ -174,18 +140,6 @@ def main():
             w.writerow([k] + [round(rows[k][l], 3) for l in layers])
     print(f"wrote {csv_path}")
 
-    # Three groups by linestyle -- languages dotted, "style" behaviours
-    # (cot/formality/humor) solid, "safety" behaviours (jailbreak/
-    # truthfulness/bias/toxicity -- EXTERNAL_EVAL in attributes.py, the ones
-    # whose direction/eval come from an external corpus rather than a
-    # register-contrast prompt) dash-dot, so the safety subset is visually
-    # distinguishable at a glance instead of blending into the other
-    # behaviours. With linestyle separating all three groups, their colors
-    # are free to repeat (different palettes per group -- tab10 (exactly 9
-    # distinct colors) for the 9 languages, golden-angle HSV for the 14
-    # behaviours as one shared pool, since tab20's dark/light pairs made
-    # adjacent behaviours hard to tell apart -- rather than one big palette
-    # stretched over all 23 keys).
     lang_keys = [k for k in keys if kinds[k] == "lang"]
     behav_keys = [k for k in keys if kinds[k] != "lang"]
     style_keys = [k for k in behav_keys if kinds[k] not in EXTERNAL_EVAL]
