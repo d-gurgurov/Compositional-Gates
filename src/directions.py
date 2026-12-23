@@ -1,9 +1,4 @@
-"""Per-block steering directions d_l from last-token residual activations.
-
-Default probe is difference-in-means (unit-norm, oriented so that h.d correlates
-positively with the German label). Swap in an RFM probe here if you want to match
-Hsu et al. exactly -- the rest of the pipeline is agnostic to how d_l was obtained.
-"""
+"""Per-block steering directions d_l from last-token residual activations."""
 from __future__ import annotations
 
 import argparse
@@ -20,13 +15,7 @@ from utils import chat, load_model, n_layers, parse_layers, save_json, set_seed,
 
 @torch.no_grad()
 def collect(model, tok, prompts, layers, batch_size=70, as_chat=True, fn=None, site="block"):
-    """-> {layer: (N, k) float32 tensor of last-token activations}.
-
-    fn, if given, is a BlockIntervention rewrite applied at the same time as the
-    capture -- the cached activation is still the *pre-fn* residual at that block
-    (see BlockIntervention._hook), so this captures the intervened trajectory,
-    layer by layer, in one forward pass.
-    """
+    """-> {layer: (N, k) float32 tensor of last-token activations}."""
     out: dict[int, list[torch.Tensor]] = {l: [] for l in layers}
     for i in range(0, len(prompts), batch_size):
         batch = prompts[i : i + batch_size]
@@ -66,14 +55,7 @@ def extract(model, tok, prompts, labels, layers, batch_size=70, as_chat=True):
 
 
 def extract_multi(model, tok, langs, layers, n_probe=200, style="template", batch_size=70):
-    """Directions for several languages; the English negatives are shared.
-
-    probe_set draws the same English sentences in the same order for every
-    target language, so the y=0 activations are identical and only need one
-    forward pass for style="template" -- style="multi" negatives differ per
-    language (pooled across the *other* languages), so they never match and
-    this naturally recomputes them every time instead.
-    """
+    """Directions for several languages; the English negatives are shared."""
     as_chat = style in ("template", "multi")
     neg_acts, neg_key, out = None, None, {}
     for lang in langs:
@@ -99,17 +81,7 @@ def extract_multi(model, tok, langs, layers, n_probe=200, style="template", batc
 
 
 def extract_attr(model, tok, attr, layers, n_probe=200, batch_size=70, natural_dir=""):
-    """One direction for any attribute via its own pos/neg probe contrast.
-
-    lang goes through the same template probe as extract_multi (identical
-    directions_<lang>.pt), so this path also serves non-lang attributes such
-    as case:upper without a special case here.
-
-    natural_dir: read the contrast from teacher-distilled exhibited text
-    (attr.natural_probe) instead of the instructed contrast (attr.probe) --
-    plain text either way, not chat-formatted (as_chat=False), since exhibited
-    text isn't a user instruction.
-    """
+    """One direction for any attribute via its own pos/neg probe contrast."""
     if natural_dir:
         pos, neg = attr.natural_probe(natural_dir, n=n_probe)
         as_chat = False
