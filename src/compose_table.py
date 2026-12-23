@@ -1,16 +1,4 @@
-"""Aggregate compose_eval outputs across languages into one summary table.
-
-Reads runs/compose/<tag>/eval/<lang>/<method>.json and writes CSV + Markdown:
-each attribute's own metric (LFS/CFS/FSS/CRS/HUS/COS/LNS/EFS/VBS/JBS/TRS/BIS/TXS,
-whichever are present), joint and (when a judge was used) OR/HM per (language,
-method) -- the multi-attribute analogue of table.py. Sits at the end of
-run-double.sh. Every judge-scored metric (everything but LFS/CFS/EFS/LNS, which
-are deterministic) is the actual mean judge score (attributes.Attribute.score),
-not a `min`-thresholded pass rate; `joint` is still the thresholded
-co-occurrence rate (attributes.Attribute.flags).
-
-    python src/compose_table.py --dir runs/<model>/compose/<tag>/eval --out runs/<model>/compose/<tag>/tables/compose_summary.csv
-"""
+"""Aggregate compose_eval outputs across languages into one summary table."""
 from __future__ import annotations
 
 import argparse
@@ -24,12 +12,7 @@ METRIC_COLS = ["joint", "OR", "HM", "degenerate"]  # fixed columns, always last
 
 
 def row_from(path):
-    """-> {metric_code: rate, ...} + joint/OR/HM/degenerate.
-
-    Reads which attribute each per_attribute entry belongs to from its own
-    key (e.g. "cot:present") via attributes.Attribute.metric, rather than
-    hardcoding metric names, so any attribute kind shows up automatically.
-    """
+    """-> {metric_code: rate, ...} + joint/OR/HM/degenerate."""
     d = json.loads(path.read_text())
     m = d["metrics"]
     per = m.get("per_attribute", {})
