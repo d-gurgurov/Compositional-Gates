@@ -1,12 +1,4 @@
-"""Experiment 2 analysis: how does the learned coefficient adapt?
-
-Consumes the alpha tensors dumped by `evaluate.py --record_alphas`. Each recorded
-chunk with T>1 comes from the prompt forward pass; chunks with T==1 are single
-generated tokens, so the two phases can be separated by shape.
-
-Figure defaults target ACL camera-ready: Times-like serif, 8-9pt type, single
-column (3.15in) or double (6.3in), vector PDF with embedded fonts.
-"""
+"""Per-layer statistics of recorded LAS/CLAS alphas, split into prompt and generated tokens."""
 from __future__ import annotations
 
 import argparse
