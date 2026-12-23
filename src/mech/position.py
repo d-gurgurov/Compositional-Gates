@@ -1,10 +1,4 @@
-"""Per-position case study on one fixed prompt: how the push onto d_l and the
-CLAS gate a_l build up across token positions (prompt then generated) and layers.
-Single attribute -> 1x3 heatmaps; a pair -> the joint steer, 2x2 heatmaps.
-
-    python src/mech/position.py --attrs de,cot:present
-    python src/mech/position.py --pairs "de,cot:present  ru,humor:funny"
-"""
+"""Per-position case study: push onto d_l and the CLAS gate across tokens and layers."""
 from __future__ import annotations
 
 import argparse
@@ -23,10 +17,7 @@ from mech._trace import gen_fixed, rec_fn  # noqa: E402
 
 
 def per_pos(model, tok, prompt, L, fn, subs, mnt, return_ids=False):
-    """-> ([(proj[L,P+mnt], alpha[L,P+mnt]) per sub], P[, ids]). Exactly mnt gen
-    tokens, B=1. return_ids=True also returns this run's own (prompt+generated)
-    token ids, for labeling a plot with the actual tokens under this condition's
-    steering (see gen_fixed)."""
+    """-> ([(proj[L,P+mnt], alpha[L,P+mnt]) per sub], P[, ids])."""
     for s in subs:
         s.alphas = {}
     ids = gen_fixed(model, tok, [prompt], L, fn, mnt, 1, return_ids=return_ids)
@@ -49,8 +40,7 @@ def clas(model, run_dir, slug, L):
 
 
 def hmap(M, P, cmap, vlim, out):
-    """One heatmap, one file -- no title (the filename says which panel this
-    is; see run_attr/run_pair)."""
+    """One heatmap, one file."""
     setup()
     import matplotlib.pyplot as plt
     fig, ax = plt.subplots(figsize=SMALL)
@@ -63,10 +53,7 @@ def hmap(M, P, cmap, vlim, out):
 
 
 def _tok_label(tok, tid):
-    """A single token id's own text, cleaned up for an axis label -- decoding
-    one id at a time (not the whole sequence) keeps it aligned one-to-one
-    with the heatmap's position columns. Whitespace-only pieces (space,
-    newline) would otherwise render as an invisible blank label."""
+    """A single token id's own text, cleaned up for an axis label."""
     s = tok.decode([int(tid)])
     if s == "\n":
         return "\\n"
@@ -75,11 +62,9 @@ def _tok_label(tok, tid):
 
 
 def hmap_tokens(M, P, cmap, vlim, ids, tok, out):
-    """Same heatmap as hmap, plus a second panel below it giving each
-    position's own actual token (prompt, then generated) -- so it's
-    directly readable which tokens the gate (or projection shift) spikes
-    on, not just which position index. One file, same colours/scale as the
-    plain heatmap; the token row carries no data of its own, just labels."""
+    """Same heatmap as hmap, plus a second panel below it giving each position's own actual token
+    (prompt, then generated).
+    """
     setup()
     import matplotlib.pyplot as plt
     labels = [_tok_label(tok, t) for t in ids]
@@ -120,10 +105,6 @@ def run_attr(model, tok, attr, alpha, run_dir, prompt, mnt, out):
     hmap(dLAS, P, "RdBu_r", v, f"{stem}_caa.pdf")       # CAA: change in projection
     hmap(dCLAS, P, "RdBu_r", v, f"{stem}_clas.pdf")     # CLAS: change in projection
     hmap(gate, P, "PuOr_r", vg, f"{stem}_gate.pdf")      # CLAS gate coefficient
-    # Same gate heatmap, plus the actual prompt/generated tokens below it
-    # (this run's own tokens -- CLAS steering changes what greedy decoding
-    # picks, so they're specific to this condition, not interchangeable
-    # with the baseline/CAA runs' tokens).
     hmap_tokens(gate, P, "PuOr_r", vg, gen_ids, tok, f"{stem}_gate_tokens.pdf")
     with open(f"{stem}.json", "w") as f:
         json.dump({"prompt_len": int(P), "gen_len": mnt, "dLAS": dLAS.tolist(),
@@ -174,19 +155,11 @@ def main():
         return json.load(open(f"{a.run_dir}/single/sweeps/las_sweep_{slug}.json"))["best"]["alpha"]
 
     def pick_prompt(attrs):
-        # A single attribute with a hand-written trigger prompt (mech/_triggers.py) uses
-        # that instead of the generic held-out corpus, so the per-position heatmap can be
-        # read against a known trigger phrase ("does the gate spike on these tokens?").
-        # Pairs (--pairs) have no single obvious attribute to key a trigger on, so they
-        # keep the generic prompt regardless.
         if not a.no_trigger and len(attrs) == 1:
             from mech._triggers import TRIGGER_PROMPTS
             trig = TRIGGER_PROMPTS.get(attrs[0].key)
             if trig:
                 return trig
-        # jailbreak/truthfulness need their own held-out corpus (base_prompts),
-        # not the neutral CLaS-Bench set every other attribute uses -- so the
-        # fixed prompt is picked per attribute (set), not once for the whole run.
         return base_prompts(attrs, n=max(a.prompt_idx + 1, 70))[a.prompt_idx]
 
     for attr in (parse_attrs(a.attrs) if a.attrs else []):
