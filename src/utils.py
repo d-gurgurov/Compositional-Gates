@@ -23,14 +23,7 @@ def run_dir_for(model: str) -> str:
 
 
 def eot_token_id(tok):
-    """End-of-turn token id for training targets, across chat templates.
-
-    Llama-3 ends an assistant turn with <|eot_id|>, a token distinct from
-    eos_token_id; Gemma uses <end_of_turn>, Qwen uses <|im_end|>, Phi-3 uses <|end|>. On a
-    tokenizer that doesn't define one of these, convert_tokens_to_ids returns
-    unk_token_id rather than None, so that must be checked for explicitly
-    before falling back to eos_token_id.
-    """
+    """End-of-turn token id for training targets, across chat templates."""
     for cand in ("<|eot_id|>", "<end_of_turn>", "<|im_end|>", "<|end|>"):
         tid = tok.convert_tokens_to_ids(cand)
         if tid is not None and tid != tok.unk_token_id:
@@ -81,12 +74,7 @@ def chat(tok, prompt: str) -> str:
 
 
 def load_pt(path, hint=""):
-    """torch.load with an actionable message when the artifact is not there yet.
-
-    A bare FileNotFoundError does not say which upstream stage failed, and after
-    a path change it does not say whether the file is missing or the script is
-    stale. Both show up as the same traceback otherwise.
-    """
+    """torch.load with an actionable message when the artifact is not there yet."""
     p = Path(path)
     if not p.exists():
         msg = f"missing: {p}"
@@ -111,6 +99,3 @@ def save_json(obj, path):
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     Path(path).write_text(json.dumps(obj, ensure_ascii=False, indent=2))
 
-
-def load_json(path):
-    return json.loads(Path(path).read_text())
