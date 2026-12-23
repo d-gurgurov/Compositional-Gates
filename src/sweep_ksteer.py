@@ -1,10 +1,4 @@
-"""Grid-searches k_steer.py's shared alpha for a target-attribute combination on
-a held-out slice of the eval prompts, picking the value that maximizes HM (the
-combo's joint harmonic mean across attributes + relevance) -- the compositional
-analogue of sweep_las.py, which only ever tunes one attribute at a time. A
-single alpha is broadcast to every attribute (k_steer.py's --alpha convention
-still allows per-attribute values once a good shared scale is known).
-"""
+"""Grid-search the K-Steer alpha for an attribute combination by HM on a held-out slice."""
 from __future__ import annotations
 
 import argparse
@@ -21,12 +15,7 @@ from utils import MODEL, load_model, n_layers, parse_layers, save_json, set_seed
 
 
 def tune_items(attrs, prompt_lang, ref_lang, n_tune):
-    """Same routing as compose_eval.route_items, but sized for a sweep the way
-    sweep_las.py is: n_tune total for prompt_lang="en"/<lang>, n_tune *per
-    source language* under "mixed" (mixed_eval_set(n_per_lang=n_tune)) rather
-    than a slice of route_items' fixed-size (n_per_lang=10) pool, which would
-    silently shrink the tuning set under "mixed" instead of scaling with it.
-    """
+    """Same routing as compose_eval.route_items, but sized for a sweep the way sweep_las.py is."""
     ext = next((x for x in attrs if getattr(x, "kind", None) in EXTERNAL_EVAL), None)
     if ext is not None:
         return [dict(it) for it in ext.eval_items()[:n_tune]]
