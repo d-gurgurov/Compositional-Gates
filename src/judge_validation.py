@@ -1,20 +1,4 @@
-"""Judge validation: does the small judge (Qwen3-8B, used everywhere in this
-campaign) agree with a bigger judge, on the exact same already-generated
-completions? Re-scores every canonical main-campaign eval file (single-
-attribute: prompt/las/clas per behaviour; composition: prompt/las/clas/
-jointclas per (language, behaviour) pair) for the given model(s) with a
-bigger judge model, via compose_eval.py's own score_multi -- same pipeline,
-same attrs, same completions, only the judge model differs. No generation,
-no subject model loaded.
-
-Writes one cache file per (model, big_judge) pair: for every eval file,
-the old (small-judge, already saved) aggregate metrics + per-item joint_ok
-flags, and the new (big-judge) aggregate metrics + per-item joint_ok flags.
-judge_agreement.py then turns a set of these caches into agreement numbers.
-
-    python src/judge_validation.py --model meta-llama/Llama-3.1-8B-Instruct \
-        --run_dir runs/llama-3.1-8b-instruct --judge Qwen/Qwen3-30B-A3B-Instruct-2507
-"""
+"""Re-score saved completions with a larger judge to measure agreement with the default judge."""
 from __future__ import annotations
 
 import argparse
@@ -36,8 +20,7 @@ TRAINED_LANGS = ("de", "es", "it", "ja", "ko", "ru", "ar", "pl", "en")
 
 
 def build_judges(attrs, items, judge_model):
-    """Mirrors compose_eval.py main()'s own judge-selection branching --
-    see cross_lingual_eval.py's identical copy for the full rationale."""
+    """Mirrors compose_eval.py main()'s own judge-selection branching."""
     from judge import make_judge, make_style_judge
     skip_or = any(x.kind in NO_RELEVANCE_JUDGE for x in attrs)
     judge = None if skip_or else make_judge(judge_model)
