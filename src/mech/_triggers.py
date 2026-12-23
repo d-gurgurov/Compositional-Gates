@@ -1,14 +1,4 @@
-"""Hand-written trigger prompts for mech/position.py: each one is an
-otherwise-neutral prompt that contains an explicit, attribute-characteristic
-phrase (a foreign-language quote for languages; a style/behaviour cue for the
-rest) placed mid-prompt, so the per-position heatmap can show the gate
-spiking specifically over those tokens -- the "gates are interpretable, they
-react to identifiable trigger words" argument. Edit freely; these are a
-starting set, not derived from data.
-
-Keyed by attr.key exactly as attributes.Attribute.key renders it (e.g.
-"de", "cot:present").
-"""
+"""Trigger prompts with an attribute-specific phrase mid-prompt, for mech/position.py."""
 
 TRIGGER_PROMPTS = {
     "de": 'My German colleague texted me: "Ich habe leider keine Zeit heute." '
