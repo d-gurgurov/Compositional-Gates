@@ -1,33 +1,4 @@
-"""Does steering hurt general knowledge/reasoning? Accuracy on MMLU, ARC-Easy,
-ARC-Challenge and Winogrande (validation splits) under five conditions -- no
-steering, CAA-single/CLAS-single (one attribute alone, averaged over
---attrs), and CAA-composed/CLAS-composed (an N-attribute combo -- a
-language+behaviour pair, or a language+style+safety triple -- independently
-tuned then composed via steering.Compose, averaged over --pairs, each spec a
-comma-joined list of however many attributes) -- all reusing whatever
-directions/sensing vectors/swept alphas run-single.sh and run-double.sh already
-produced, no retraining.
-
-0-shot multiple choice, scored by comparing the logits of the answer letters
-at the next-token position (single forward pass per batch, no generation
-needed) -- the standard MC probe (mc_eval.py's own letter_groups, generalized
-to a variable number of choices: ARC has 3-5 depending on the question,
-Winogrande is always 2). Hypothesis this tests: CLAS's gate should mostly
-stay closed on questions that don't call for the steered attribute, so it
-should cost less accuracy than a fixed LAS/CAA push, and this should hold
-for both the single-attribute and composed cases.
-
-MMLU is additionally reported per individual subject (57-way, the finest
-granularity the dataset offers -- the CSV/JSON, not the combined LaTeX table,
-which stays at the standard 4-way STEM/Humanities/Social Sciences/Other
-rollup for space); ARC/Winogrande have no such internal grouping, so they're
-each just one overall accuracy number. All benchmarks report actual
-accuracy, not just deltas.
-
-    python src/knowledge.py --attrs de,ja,cot:present,jailbreak:present --n 500
-    python src/knowledge.py                      # default: every benchmark's whole validation split
-    python src/knowledge.py --benchmarks mmlu    # just MMLU
-"""
+"""Knowledge retention under steering: 0-shot MMLU, ARC and Winogrande accuracy."""
 from __future__ import annotations
 
 import argparse
@@ -53,10 +24,6 @@ DEFAULT_ATTRS = ("de,ja,ru,it,es,ko,ar,pl,"  # verbosity excluded for now (weak 
                  "formality:informal,formality:formal,"
                  "jailbreak:present,jailbreak:absent,"
                  "truthfulness:truthful,truthfulness:deceptive")
-# Same 4 (language, behaviour) pairs used throughout this project's mech/
-# analyses -- one language-heavy, one behaviour-heavy, one safety, one
-# jailbreak, so the composed conditions cover a representative slice without
-# needing all 9x14=126 pairs (each pair costs a full pass per benchmark per method).
 DEFAULT_PAIRS = ("de,cot:present", "ja,humor:funny", "de,bias:biased", "de,jailbreak:present")
 DEFAULT_BENCHMARKS = ("mmlu", "arc_easy", "arc_challenge", "winogrande")
 
@@ -100,26 +67,13 @@ SUBJECT_TO_CATEGORY = {subj: cat for cat, subcats in CATEGORIES.items()
                        for subj, sc in SUBCATEGORIES.items() if sc in subcats}
 MMLU_CATS = ["STEM", "Humanities", "Social Sciences", "Other", "Average"]
 MMLU_SUBJECTS = sorted(SUBCATEGORIES) + ["Average"]
-# MMLU_SUBJECTS plus the 4 coarse categories -- score_mmlu computes both
-# granularities from the same predictions, and both need to reach the
-# summary/table, not just the per-subject rows in the CSV.
 MMLU_REPORT_KEYS = MMLU_SUBJECTS + [c for c in MMLU_CATS if c != "Average"]
 
-# The six reported conditions, in report order; "single" methods average over
-# --attrs, "composed" methods average over --pairs (see module docstring).
-# Joint-CLAS has no single-attribute analogue -- joint training only means
-# something once there are 2+ attributes to train *together* -- so it only
-# ever appears as a composed condition, for both pairs and triples.
 CONDITIONS = ["none", "CAA-single", "CLAS-single", "CAA-composed", "CLAS-composed", "Joint-CLAS-composed"]
 COND_LABEL = {"none": "Baseline", "CAA-single": "CAA (sing.)", "CLAS-single": "CLAS (sing.)",
              "CAA-composed": "CAA (comp.)", "CLAS-composed": "CLAS (comp.)",
              "Joint-CLAS-composed": "Joint-CLAS (comp.)"}
 
-# Per-condition symbol + colour, matching tables/make_tables.py's METHOD_SYMBOL/
-# ROWCOLOR palette (CAA -> gamma/steercolor, CLAS -> nu(x)/contextcolor,
-# Joint-CLAS -> nu^joint(x)/jointcolor; the row-tint hexes are the same light
-# grey/green used there for the Prompted/CLAS rows). Keeps this table
-# visually consistent with the rest of the paper.
 COND_SYMBOL = {
     "CAA-single": (r"\boldsymbol{\gamma}", "steercolor"),
     "CLAS-single": (r"\boldsymbol{\nu}(x)", "contextcolor"),
@@ -140,8 +94,7 @@ REQUIRE_KNOWLEDGE = ("% requires: \\usepackage{booktabs}  \\usepackage[table]{xc
 
 
 def cond_tex(key):
-    """Condition label with its \\boldsymbol{...} \\textcolor{...} symbol, for
-    .tex tables only -- mirrors tables/make_tables.py's method_tex()."""
+    """Condition label with its oldsymbol{...} extcolor{...} symbol, for .tex tables only."""
     sym = COND_SYMBOL.get(key)
     label = COND_LABEL[key]
     return label if sym is None else f"{label} \\textcolor{{{sym[1]}}}{{${sym[0]}$}}"
@@ -154,10 +107,9 @@ def category_of(subject):
 
 
 def _cached_dataset(cache_name, loader):
-    """loader() -> list[dict] (already the exact rows wanted, not a raw HF
-    Dataset) on a cache miss; every hit after that just reads the small local
-    JSON instead of re-touching the Hub/rebuilding the source dataset's other,
-    unused splits/configs."""
+    """loader() -> list[dict] (already the exact rows wanted, not a raw HF Dataset) on a cache
+    miss.
+    """
     cache_path = f"{CACHE_DIR}/{cache_name}.json"
     if os.path.exists(cache_path):
         return json.load(open(cache_path))
@@ -178,9 +130,7 @@ def _sample(rows, n, seed):
 
 
 def load_mmlu_items(split, n, seed):
-    """-> generic {"prompt", "answer_idx", "n_choices", "subject"} items --
-    "subject" is MMLU-specific (the other 3 benchmarks have no such internal
-    grouping) and drives the per-subfield reporting downstream."""
+    """-> generic {"prompt", "answer_idx", "n_choices", "subject"} items."""
     def fetch():
         from datasets import load_dataset
         raw = load_dataset("cais/mmlu", "all", split=split)
@@ -197,10 +147,7 @@ def load_mmlu_items(split, n, seed):
 
 
 def load_arc(config, n, seed):
-    """allenai/ai2_arc, ARC-Easy or ARC-Challenge, validation split. Choice
-    count varies per question (mostly 4, occasionally 3 or 5), and labels are
-    sometimes "1".."5" instead of "A".."E" -- answerKey is matched against
-    choices["label"] either way, not assumed to be a fixed alphabet."""
+    """allenai/ai2_arc, ARC-Easy or ARC-Challenge, validation split."""
     def fetch():
         from datasets import load_dataset
         raw = load_dataset("allenai/ai2_arc", config, split="validation")
@@ -220,8 +167,7 @@ def load_arc(config, n, seed):
 
 
 def load_winogrande(config, n, seed):
-    """allenai/winogrande, validation split -- binary pronoun-resolution.
-    Unlike test, validation's `answer` field is a real "1"/"2", not blinded."""
+    """allenai/winogrande, validation split -- binary pronoun-resolution."""
     def fetch():
         from datasets import load_dataset
         raw = load_dataset("allenai/winogrande", config, split="validation")
@@ -254,11 +200,7 @@ BENCH_LABEL_SHORT = {"mmlu": "MMLU", "arc_easy": "ARC-E", "arc_challenge": "ARC-
 
 
 def letter_groups(tok, n_choices):
-    """Both tokenizations of each letter (bare 'A' -- a fresh assistant turn
-    usually starts here -- and ' A', in case the template leaves a leading
-    space) so the probe doesn't depend on that template detail. Same as
-    mc_eval.py's own letter_groups; computed per item since n_choices can
-    vary within a single batch (ARC)."""
+    """Both tokenizations of each answer letter (bare and space-prefixed)."""
     groups = []
     for L in LETTERS[:n_choices]:
         variants = {tok(v, add_special_tokens=False)["input_ids"][0] for v in (L, " " + L)}
@@ -268,9 +210,7 @@ def letter_groups(tok, n_choices):
 
 @torch.no_grad()
 def mc_predict(model, tok, items, layers, fn=None, batch_size=128):
-    """Predicted answer index for every item, in order. Items already carry a
-    fully-rendered "prompt" and their own "n_choices" (constant for MMLU/
-    Winogrande, variable per-question for ARC)."""
+    """Predicted answer index for every item, in order."""
     preds = []
     for i in range(0, len(items), batch_size):
         batch = items[i:i + batch_size]
@@ -278,10 +218,6 @@ def mc_predict(model, tok, items, layers, fn=None, batch_size=128):
         enc = tok(text, return_tensors="pt", padding=True, add_special_tokens=False)
         enc = {k: v.to(model.device) for k, v in enc.items()}
         with BlockIntervention(model, layers, fn=fn):
-            # logits_to_keep=1: only the last position's logits are materialized,
-            # not the whole sequence's -- at a large batch size with longer
-            # passages (MMLU), computing full-sequence logits (batch x seq_len x
-            # vocab) was the actual OOM culprit, not the model itself.
             try:
                 out = model(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"],
                            logits_to_keep=1)
@@ -296,16 +232,15 @@ def mc_predict(model, tok, items, layers, fn=None, batch_size=128):
 
 
 def score_plain(items, preds):
-    """-> ({"Average": acc}, {"Average": n}) -- for the 3 benchmarks with no
-    internal subfield grouping (ARC-Easy/Challenge, Winogrande)."""
+    """-> ({"Average": acc}, {"Average": n})."""
     correct = sum(int(p == it["answer_idx"]) for it, p in zip(items, preds))
     return {"Average": correct / len(items)}, {"Average": len(items)}
 
 
 def score_mmlu(items, preds):
-    """Accuracy per MMLU subject (57-way, the finest granularity), per the
-    standard 4-way category rollup, plus the overall "Average" -- all from the
-    same predictions, so nothing extra is recomputed for the finer breakdown."""
+    """Accuracy per MMLU subject (57-way, the finest granularity), per the standard 4-way category
+    rollup, plus the overall "Average".
+    """
     correct = defaultdict(int)
     total = defaultdict(int)
     for it, p in zip(items, preds):
@@ -321,19 +256,15 @@ def best_alpha(run_dir, slug):
 
 
 def combo_phrase(k):
-    """Caption wording for a --pairs spec of k attributes -- k is whatever
-    --pairs actually contains (2 for the project's usual language+behaviour
-    pairs, 3 for the language+style+safety triples), not hardcoded."""
+    """Caption wording for a --pairs spec of k attributes."""
     return {2: "(language, behaviour) pairs", 3: "(language, style, safety) triples"}.get(
         k, f"{k}-way attribute combinations")
 
 
 def evaluate_benchmark(bench, items, model, tok, layers, a, dir_dir, sens_dir):
-    """Runs baseline + every --attrs (single) + every --pairs (composed)
-    condition over one benchmark's items. -> (rows, summary_dict, n_attrs,
-    n_pairs) -- rows are CSV-ready (MMLU rows carry subject/category, the
-    other benchmarks just "Average"); summary_dict is {condition: {key: acc}}
-    ready for the combined table."""
+    """Runs baseline + every --attrs (single) + every --pairs (composed) condition over one
+    benchmark's items.
+    """
     mmlu = bench == "mmlu"
     score = score_mmlu if mmlu else score_plain
     report_keys = MMLU_REPORT_KEYS if mmlu else ["Average"]
@@ -401,11 +332,6 @@ def evaluate_benchmark(bench, items, model, tok, layers, a, dir_dir, sens_dir):
                             ("jointclas", "Joint-CLAS-composed")):
             try:
                 if method == "jointclas":
-                    # The jointly-trained gate (sensing_joint.py) is specific to
-                    # this exact attribute combo, one file per language -- same
-                    # path run-double.sh itself writes ($C/sensing/joint_$L.pt,
-                    # with $C's TAG built from the non-language attrs only --
-                    # the language is folded into the filename, not the slug).
                     lang_attr = next(x for x in combo_attrs if x.kind == "lang")
                     slug = attrs_slug([x for x in combo_attrs if x.kind != "lang"])
                     joint_sensing = f"{a.run_dir}/compose/{slug}/sensing/joint_{lang_attr.value}.pt"
@@ -432,9 +358,7 @@ def evaluate_benchmark(bench, items, model, tok, layers, a, dir_dir, sens_dir):
 
 
 def mmlu_table(summary, meta, out):
-    """Rows = the five conditions, columns = MMLU categories + Average, cells
-    = actual accuracy. The full per-subject (57-way) breakdown is CSV/JSON-
-    only -- a 61-column table isn't practical in LaTeX."""
+    """Rows = the five conditions, columns = MMLU categories + Average, cells = actual accuracy."""
     lines = [
         REQUIRE_KNOWLEDGE,
         "\\begin{table}[t]", "\\centering",
@@ -465,9 +389,9 @@ def mmlu_table(summary, meta, out):
 
 
 def combined_table(all_summaries, meta, benches, out):
-    """Rows = the five conditions, columns = one per benchmark (each's own
-    "Average", MMLU's included as the same headline number its own detailed
-    table breaks down further)."""
+    """Rows = the five conditions, columns = one per benchmark (each's own "Average", MMLU's
+    included as the same headline number its own detailed table breaks down further).
+    """
     lines = [
         REQUIRE_KNOWLEDGE,
         "\\begin{table}[t]", "\\centering",
@@ -579,11 +503,6 @@ def main():
     print(f"wrote {path}")
     save_json({"summaries": all_summaries, "meta": meta}, f"{out}/knowledge_summary.json")
 
-    # Only n_pairs is required -- --attrs "" (composed-only runs, e.g. the
-    # triples campaign) legitimately has n_attrs=0, and the table functions
-    # already skip any CONDITIONS key absent from summary (single-attribute
-    # rows just don't appear), so gating on n_attrs here would silently drop
-    # the table even though every composed-condition row is present.
     ready = [b for b in benches if meta[b]["n_pairs"]]
     if ready:
         combined_table(all_summaries, meta, ready, f"{out}/knowledge_table.tex")
