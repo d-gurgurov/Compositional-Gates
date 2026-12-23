@@ -1,32 +1,4 @@
-"""Sequentially-trained sensing vectors: fix attribute A's gate first, then
-train attribute B's gate with A already steering.
-
-sensing_joint.py trains both gates *together* against the same joint loss --
-every optimizer step updates both (w_A,b_A) and (w_B,b_B) at once. That can let
-one attribute's gate win out over the other's when the joint objective is
-easier to satisfy by leaning on one of them (exactly the failure mode
-gate_coupling.py documents happening at *inference* time between two
-independently-trained gates -- joint training doesn't prevent an analogous
-thing from happening during *training*).
-
-This script instead trains order-dependently: attribute A's gate is loaded
-already-trained (an ordinary sensing.py artifact, or trained fresh here if A
-has a deterministic transform) and then FROZEN -- its parameters never move
-again. Attribute B's gate is trained from scratch with A's frozen CLAS active
-in every forward pass (steering.Compose over [A_frozen, B_trainable]), against
-the same joint completion target sensing_joint.py uses (carries both
-attributes). So B's gate is optimized to do the best it can *given* A's
-already-settled intervention, rather than the two negotiating a compromise
-simultaneously -- A's quality is never traded away for B's.
-
-The output is saved in the exact same {attr_key: {state_dict, layers}} format
-sensing_joint.py produces, so it's a drop-in for compose_eval.py's existing
---method jointclas --joint_sensing <this file> -- no changes needed there.
-
-    python src/sensing_sequential.py --attrs de,humor:funny
-    python src/compose_eval.py --attrs de,humor:funny --method jointclas \\
-        --joint_sensing runs/sensing/sequential_de+humor_funny.pt --judge Qwen/Qwen3-8B
-"""
+"""Sequential sensing vectors: freeze attribute A's gate, then train B's gate on top."""
 from __future__ import annotations
 
 import argparse
@@ -43,8 +15,7 @@ from utils import MODEL, ensure_dir, load_model, load_pt, n_layers, parse_layers
 
 def train_second(model, tok, clas_A, key_A, clas_B, key_B, layers, train_items, val_items,
                  steps=16, accum=20, lr_w=3e-3, lr_b=1e-1):
-    """Only clas_B's parameters are in the optimizer; clas_A fires every forward
-    pass (via Compose) but is excluded from param_groups, so it never moves."""
+    """Only clas_B's parameters are in the optimizer."""
     comp = Compose([(key_A, clas_A), (key_B, clas_B)])
     opt = torch.optim.AdamW(clas_B.param_groups(lr_w, lr_b))
     dev = model.device
